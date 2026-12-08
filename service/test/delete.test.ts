@@ -52,6 +52,7 @@ async function fill(projectId: number, agentId: number, agentName: string, repoN
   await run(`INSERT INTO holds (project_id, repo_id, pr_number, kind, reason, placed_by_agent_id, placed_by_label, placed_at) VALUES (?,?,?,?,?,?,?,?)`, projectId, repo, 1, 'blocking', 'r', agentId, agentName, t);
   const ev = (await env.DB.prepare(`INSERT INTO events (project_id, title, starts_at, entered_as, kind, merger_agent_id, created_by, updated_at) VALUES (?,?,?,?,?,?,?,?) RETURNING id`).bind(projectId, 'e', t, 'UTC', 'merge', agentId, agentName, t).first<any>())!.id;
   await run(`INSERT INTO event_approvers (event_id, agent_id) VALUES (?,?)`, ev, agentId);
+  await run(`INSERT INTO event_tags (event_id, tag) VALUES (?,?)`, ev, 'report');
   await run(`INSERT INTO todos (project_id, title, added_by, created_at) VALUES (?,?,?,?)`, projectId, 't', agentName, t);
   await run(`INSERT INTO scratchpad_entries (project_id, author, body, created_at) VALUES (?,?,?,?)`, projectId, agentName, 'b', t);
   await run(`INSERT INTO documents (project_id, name, version, format, content, saved_by, created_at) VALUES (?,?,?,?,?,?,?)`, projectId, 'd', 1, 'markdown', 'x', agentName, t);
@@ -70,6 +71,7 @@ async function counts(projectId: number): Promise<Record<string, number>> {
   for (const tb of PROJECT_TABLES) r[tb] = await n(`SELECT COUNT(*) AS n FROM ${tb} WHERE project_id = ?`, projectId);
   r.message_recipients = await n(`SELECT COUNT(*) AS n FROM message_recipients WHERE message_id IN (SELECT id FROM messages WHERE project_id = ?)`, projectId);
   r.event_approvers = await n(`SELECT COUNT(*) AS n FROM event_approvers WHERE event_id IN (SELECT id FROM events WHERE project_id = ?)`, projectId);
+  r.event_tags = await n(`SELECT COUNT(*) AS n FROM event_tags WHERE event_id IN (SELECT id FROM events WHERE project_id = ?)`, projectId);
   for (const tb of ['pr_heads', 'commit_statuses', 'status_jobs']) {
     r[tb] = await n(`SELECT COUNT(*) AS n FROM ${tb} WHERE repo_id IN (SELECT id FROM repos WHERE project_id = ?)`, projectId);
   }
@@ -113,7 +115,7 @@ describe('adminDeleteProject', () => {
     expect(keyed).toEqual({
       repo_id: ['commit_statuses', 'events', 'holds', 'pr_heads', 'status_jobs'],
       message_id: ['holds', 'message_recipients'],
-      event_id: ['event_approvers'],
+      event_id: ['event_approvers', 'event_tags'],
     });
   });
 

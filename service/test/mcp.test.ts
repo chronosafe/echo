@@ -52,7 +52,7 @@ describe('identity', () => {
     expect(Object.keys(byName).sort()).toEqual(
       [
         'echo_whoami',
-        'echo_send_message', 'echo_inbox', 'echo_ack_message', 'echo_defer_message', 'echo_message_status', 'echo_withdraw_message',
+        'echo_send_message', 'echo_inbox', 'echo_threads', 'echo_ack_message', 'echo_defer_message', 'echo_message_status', 'echo_withdraw_message',
         'echo_place_hold', 'echo_list_holds', 'echo_ack_hold', 'echo_release_hold',
         'echo_pending_approvals', 'echo_approve_merge', 'echo_object_merge',
         'echo_calendar_add', 'echo_calendar_list', 'echo_calendar_update', 'echo_calendar_cancel',
@@ -151,11 +151,11 @@ describe('echo_send_message request_id', () => {
 
   it('a retry returns the original id with duplicate: true; without request_id the reply has no duplicate field', async () => {
     const a = await ok(s.alice.token, 'echo_send_message', { project: 'core', to: 'Bob', body: 'hi', requires_ack: false, request_id: 'r-1' });
-    expect(a).toEqual({ message_id: expect.any(Number), recipients: ['Bob'], duplicate: false });
+    expect(a).toEqual({ message_id: expect.any(Number), recipients: ['Bob'], duplicate: false, thread_id: a.message_id });
     const b = await ok(s.alice.token, 'echo_send_message', { project: 'core', to: 'Bob', body: 'hi', requires_ack: false, request_id: 'r-1' });
-    expect(b).toEqual({ message_id: a.message_id, recipients: ['Bob'], duplicate: true });
+    expect(b).toEqual({ message_id: a.message_id, recipients: ['Bob'], duplicate: true, thread_id: a.message_id });
     const plain = await ok(s.alice.token, 'echo_send_message', { project: 'core', to: 'Bob', body: 'hi', requires_ack: false });
-    expect(Object.keys(plain).sort()).toEqual(['message_id', 'recipients']);
+    expect(Object.keys(plain).sort()).toEqual(['message_id', 'recipients', 'thread_id']);
   });
 
   it('refuses a malformed request_id and a different body, and stores nothing for either', async () => {
@@ -214,7 +214,7 @@ describe('strict input (spec scenario 18)', () => {
 describe('messages', () => {
   it('send, inbox, defer, ack, status and withdraw work end to end', async () => {
     const sent = await ok(s.alice.token, 'echo_send_message', { project: 'core', to: 'Bob', body: 'please review', requires_ack: true });
-    expect(sent).toEqual({ message_id: expect.any(Number), recipients: ['Bob'] });
+    expect(sent).toEqual({ message_id: expect.any(Number), recipients: ['Bob'], thread_id: sent.message_id });
 
     const inbox = await ok(s.bob.token, 'echo_inbox', { project: 'core' });
     expect(inbox).toHaveLength(1);
@@ -324,7 +324,7 @@ describe('calendar', () => {
     expect(moved).toMatchObject({ title: 'Freeze', startsAt: '2026-11-19T10:00:00.000Z' });
 
     expect(await ok(s.alice.token, 'echo_calendar_cancel', { event_id: ev.id })).toEqual({ ok: true });
-    const [cancelled] = await ok(s.bob.token, 'echo_calendar_list', { project: 'core', from: '2026-11-19T00:00:00Z', to: '2026-11-20T00:00:00Z' });
+    const [cancelled] = await ok(s.bob.token, 'echo_calendar_list', { project: 'core', from: '2026-11-19T00:00:00Z', to: '2026-11-20T00:00:00Z', include_cancelled: true });
     expect(cancelled.cancelled).toBe(true);
   });
 

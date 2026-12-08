@@ -26,6 +26,10 @@ export type EventView = {
   mergedBy: string | null;
   afterTheFact: boolean;
   cancelled: boolean;
+  /** Lowercase labels, sorted. */
+  tags: string[];
+  /** Hidden by the owner's "clear past events"; the event itself is untouched. */
+  archived: boolean;
 };
 
 /** What a merge event's reply adds: whether approval is needed, from whom, and when they can approve. */
@@ -108,12 +112,15 @@ type EventRow = {
   merged_by: string | null;
   after_the_fact: number;
   cancelled_at: string | null;
+  archived_at: string | null;
+  tags: string | null;
 };
 
 const EVENT_SELECT = `
   SELECT e.id, e.project_id, e.title, e.starts_at, e.entered_as, e.importance, e.kind,
          r.full_name AS repo, e.pr_number, a.name AS merger, e.created_by,
-         e.merged_at, e.merged_by, e.after_the_fact, e.cancelled_at
+         e.merged_at, e.merged_by, e.after_the_fact, e.cancelled_at, e.archived_at,
+         (SELECT GROUP_CONCAT(tag, ',') FROM (SELECT tag FROM event_tags WHERE event_id = e.id ORDER BY tag)) AS tags
   FROM events e
   LEFT JOIN repos r ON r.id = e.repo_id
   LEFT JOIN agents a ON a.id = e.merger_agent_id`;
@@ -135,7 +142,45 @@ function toView(r: EventRow): EventView {
     mergedBy: r.merged_by,
     afterTheFact: r.after_the_fact === 1,
     cancelled: r.cancelled_at !== null,
+    tags: r.tags ? r.tags.split(',').sort() : [],
+    archived: r.archived_at !== null,
   };
+}
+
+const TAG_PATTERN = /^[a-z0-9][a-z0-9-]{0,23}$/;
+export const MAX_TAGS = 8;
+
+/** Trims and lowercases each tag, drops repeats, and refuses a bad one or more than MAX_TAGS. */
+export function normalizeTags(input: string[] | undefined): string[] {
+  const out = new Set<string>();
+  for (const raw of input ?? []) {
+    const tag = raw.trim().toLowerCase();
+    if (!TAG_PATTERN.test(tag)) {
+      throw ruleError(
+        'BAD_TAG',
+        `"${raw.length > 40 ? `${raw.slice(0, 40)}...` : raw}" is not a valid tag.`,
+        'A tag is 1-24 characters: lowercase letters, digits and hyphens, starting with a letter or digit, for example rollout.',
+      );
+    }
+    out.add(tag);
+  }
+  if (out.size > MAX_TAGS) {
+    throw ruleError('TOO_MANY_TAGS', `An event can have at most ${MAX_TAGS} tags; ${out.size} were given.`, `Keep the ${MAX_TAGS} that matter.`);
+  }
+  return [...out].sort();
+}
+
+/** Statements that replace an open event's tags. Guarded: nothing is written if the event closed or was archived meanwhile. */
+function replaceTagStmts(ctx: Ctx, eventId: number, tags: string[]): D1PreparedStatement[] {
+  const open = `EXISTS (SELECT 1 FROM events WHERE id = ?1 AND cancelled_at IS NULL AND merged_at IS NULL AND archived_at IS NULL)`;
+  return [
+    ctx.db.prepare(`DELETE FROM event_tags WHERE event_id = ?1 AND ${open}`).bind(eventId),
+    ...tags.map((tag) => ctx.db.prepare(`INSERT INTO event_tags (event_id, tag) SELECT ?1, ?2 WHERE ${open}`).bind(eventId, tag)),
+  ];
+}
+
+function archivedError(status?: number) {
+  return ruleError('EVENT_ARCHIVED', 'That event is archived (hidden by the owner), so it cannot be changed.', 'Ask the owner to restore it, or add a new event.', status);
 }
 
 export async function loadEvent(ctx: Ctx, id: number, inProject?: number): Promise<EventView> {
@@ -169,11 +214,13 @@ export async function addEvent(
     pr?: number;
     merger?: string;
     approvers?: string[];
+    tags?: string[];
   },
 ): Promise<EventView & Partial<ApprovalInfo>> {
   await requireProjectAccess(ctx, actor, input.projectId);
   const project = await getProject(ctx, input.projectId);
   checkTitleSize(input.title, 'event');
+  const tags = normalizeTags(input.tags);
   const { utc, enteredAs } = parseZonedTime(input.startsAt);
   const importance = checkImportance(input.importance);
   const kind = input.kind ?? 'event';
@@ -224,10 +271,11 @@ export async function addEvent(
          VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
       )
       .bind(input.projectId, input.title, utc, enteredAs, importance, kind, repoId, pr, mergerId, actorLabel(actor), ctx.now()),
-    changeStmt(ctx, { projectId: input.projectId, actor, kind: 'event.added', data: { title: input.title, startsAt: utc, kind } }),
+    changeStmt(ctx, { projectId: input.projectId, actor, kind: 'event.added', data: { title: input.title, startsAt: utc, kind, ...(tags.length ? { tags } : {}) } }),
     ctx.db.prepare(
       `UPDATE change_log SET subject_id = (SELECT MAX(id) FROM events) WHERE seq = (SELECT MAX(seq) FROM change_log)`,
     ),
+    ...tags.map((tag) => ctx.db.prepare(`INSERT INTO event_tags (event_id, tag) VALUES ((SELECT MAX(id) FROM events), ?)`).bind(tag)),
   ]);
   const id = inserted[0].results[0].id;
   const event = await loadEvent(ctx, id);
@@ -259,7 +307,7 @@ export async function updateEvent(
   ctx: Ctx,
   actor: Actor,
   id: number,
-  patch: { title?: string; startsAt?: string; importance?: Importance },
+  patch: { title?: string; startsAt?: string; importance?: Importance; tags?: string[] },
   inProject?: number,
 ): Promise<EventView & Partial<ApprovalInfo>> {
   const before = await loadEvent(ctx, id, inProject);
@@ -267,11 +315,15 @@ export async function updateEvent(
   if (before.cancelled || before.mergedAt) {
     throw ruleError('EVENT_CLOSED', 'That event is cancelled or already merged, so it cannot be changed.', 'Add a new event instead.');
   }
+  if (before.archived) {
+    throw archivedError();
+  }
   if (patch.title !== undefined) checkTitleSize(patch.title, 'event');
   const startsAt = patch.startsAt === undefined ? null : parseZonedTime(patch.startsAt);
   const importance = patch.importance === undefined ? null : checkImportance(patch.importance);
+  const tags = patch.tags === undefined ? null : normalizeTags(patch.tags);
   const moved = startsAt !== null && startsAt.utc !== before.startsAt;
-  const guard = `WHERE id = ? AND cancelled_at IS NULL AND merged_at IS NULL`;
+  const guard = `WHERE id = ? AND cancelled_at IS NULL AND merged_at IS NULL AND archived_at IS NULL`;
   // A move's approval changes (clear the old slot's approvals, withdraw and resend the requests) ride in
   // the move's own batch: either both commit or neither does, so no approval outlives its slot. The hook
   // builds them from the event as it will be after this update; they guard on the new start themselves.
@@ -299,13 +351,16 @@ export async function updateEvent(
         actor,
         kind: moved ? 'event.moved' : 'event.updated',
         subjectId: id,
-        data: moved ? { from: before.startsAt, to: startsAt!.utc } : patch,
+        data: moved ? { from: before.startsAt, to: startsAt!.utc, ...(tags ? { tags } : {}) } : { ...patch, ...(tags ? { tags } : {}) },
       },
       { guarded: true },
     ),
     ...hookStmts,
+    ...(tags ? replaceTagStmts(ctx, id, tags) : []),
   ]);
   if (res[0].meta.changes === 0) {
+    // Closed or archived between the read above and the write: say which.
+    if ((await loadEvent(ctx, id)).archived) throw archivedError(409);
     throw ruleError('EVENT_CLOSED', 'That event was cancelled or merged just now, so it cannot be changed.', 'Add a new event instead.', 409);
   }
   return withApproval(ctx, await loadEvent(ctx, id));
@@ -326,27 +381,47 @@ export async function cancelEvent(ctx: Ctx, actor: Actor, id: number, inProject?
   }
 }
 
-/** Events whose start falls in [from, to). Cancelled events are included, flagged. */
+/**
+ * Events whose start falls in [from, to). Cancelled events are left out unless includeCancelled; archived ones unless
+ * archived is 'include' (or 'only'). tag keeps only events carrying that tag.
+ */
 export async function listEvents(
   ctx: Ctx,
   actor: Actor,
-  q: { projectId: number; from: string; to: string },
+  q: { projectId: number; from: string; to: string; tag?: string; includeCancelled?: boolean; archived?: 'exclude' | 'include' | 'only' },
 ): Promise<EventView[]> {
   await requireProjectAccess(ctx, actor, q.projectId);
-  return withApprovals(ctx, await eventsBetween(ctx, q.projectId, q.from, q.to, false));
+  const tag = q.tag === undefined ? undefined : normalizeTags([q.tag])[0];
+  return withApprovals(ctx, await eventsBetween(ctx, q.projectId, q.from, q.to, { tag, includeCancelled: q.includeCancelled ?? false, archived: q.archived ?? 'exclude' }));
 }
 
-async function eventsBetween(ctx: Ctx, projectId: number, from: string, to: string, mergesOnly: boolean): Promise<EventView[]> {
+async function eventsBetween(
+  ctx: Ctx,
+  projectId: number,
+  from: string,
+  to: string,
+  o: { mergesOnly?: boolean; tag?: string; includeCancelled?: boolean; archived?: 'exclude' | 'include' | 'only' },
+): Promise<EventView[]> {
   // Stored times carry milliseconds, so bounds are normalised the same way before comparing as strings.
   const lo = parseZonedTime(from).utc;
   const hi = parseZonedTime(to).utc;
+  const where: string[] = [];
+  const binds: (string | number)[] = [projectId, lo, hi];
+  if (o.mergesOnly) where.push(`e.kind = 'merge' AND e.cancelled_at IS NULL`);
+  else if (!o.includeCancelled) where.push(`e.cancelled_at IS NULL`);
+  if (o.archived === 'only') where.push(`e.archived_at IS NOT NULL`);
+  else if (o.archived !== 'include') where.push(`e.archived_at IS NULL`);
+  if (o.tag !== undefined) {
+    where.push(`EXISTS (SELECT 1 FROM event_tags t WHERE t.event_id = e.id AND t.tag = ?)`);
+    binds.push(o.tag);
+  }
   const { results } = await ctx.db
     .prepare(
       `${EVENT_SELECT} WHERE e.project_id = ? AND e.starts_at >= ? AND e.starts_at < ?
-       ${mergesOnly ? `AND e.kind = 'merge' AND e.cancelled_at IS NULL` : ''}
+       ${where.map((w) => `AND ${w}`).join(' ')}
        ORDER BY e.starts_at, e.id`,
     )
-    .bind(projectId, lo, hi)
+    .bind(...binds)
     .all<EventRow>();
   return results.map(toView);
 }
@@ -428,7 +503,7 @@ export async function recordMerge(
 
 /** The project's merge events with start in [fromIso, toIso), in time order, with approval status. */
 export async function daySchedule(ctx: Ctx, projectId: number, fromIso: string, toIso: string): Promise<ScheduleRow[]> {
-  const events = await eventsBetween(ctx, projectId, fromIso, toIso, true);
+  const events = await eventsBetween(ctx, projectId, fromIso, toIso, { mergesOnly: true, archived: 'include' });
   const infos = approvalsHook?.describeMany ? await approvalsHook.describeMany(ctx, events) : new Map<number, ApprovalInfo>();
   const now = ctx.now();
   const rows: ScheduleRow[] = [];
@@ -442,4 +517,63 @@ export async function daySchedule(ctx: Ctx, projectId: number, fromIso: string, 
     rows.push({ ...e, ...info, status, isNext, approvers: info.approvers });
   }
   return rows;
+}
+
+/**
+ * "Clear past events": hides finished events (merged, cancelled, or a plain event whose start has passed) that started
+ * before `before`. The cutoff is capped at now, so nothing upcoming is touched, and an unmerged slot is never
+ * finished, so it is never hidden. Nothing is deleted. Returns how many events were hidden.
+ */
+export async function archivePast(ctx: Ctx, actor: Actor, projectId: number, before: string): Promise<number> {
+  await requireProjectAccess(ctx, actor, projectId);
+  await getProject(ctx, projectId);
+  const now = ctx.now();
+  const asked = parseZonedTime(before).utc;
+  const cutoff = asked < now ? asked : now;
+  const res = await ctx.db.batch([
+    ctx.db
+      .prepare(
+        `UPDATE events SET archived_at = ?1, updated_at = ?1
+         WHERE project_id = ?2 AND archived_at IS NULL AND starts_at < ?3
+           AND (merged_at IS NOT NULL OR cancelled_at IS NOT NULL OR kind = 'event')`,
+      )
+      .bind(now, projectId, cutoff),
+    changeStmt(ctx, { projectId, actor, kind: 'events.archived', data: { before: cutoff } }, { guarded: true }),
+    // The log row exists only if something was archived; it gets the count of what this run hid (archived_at = now).
+    ctx.db
+      .prepare(
+        `UPDATE change_log SET data = json_set(data, '$.count', (SELECT COUNT(*) FROM events WHERE project_id = ?1 AND archived_at = ?2))
+         WHERE seq = (SELECT MAX(seq) FROM change_log) AND kind = 'events.archived' AND project_id = ?1 AND at = ?2`,
+      )
+      .bind(projectId, now),
+  ]);
+  return res[0].meta.changes;
+}
+
+/** Brings one archived event back onto the calendar. */
+export async function restoreEvent(ctx: Ctx, actor: Actor, id: number, inProject?: number): Promise<void> {
+  const ev = await loadEvent(ctx, id, inProject);
+  await requireProjectAccess(ctx, actor, ev.projectId);
+  const res = await ctx.db.batch([
+    ctx.db.prepare(`UPDATE events SET archived_at = NULL, updated_at = ? WHERE id = ? AND archived_at IS NOT NULL`).bind(ctx.now(), id),
+    changeStmt(ctx, { projectId: ev.projectId, actor, kind: 'event.restored', subjectId: id }, { guarded: true }),
+  ]);
+  if (res[0].meta.changes === 0) throw ruleError('NOT_ARCHIVED', 'That event is not archived.', 'Nothing to do.', 409);
+}
+
+/** Every tag in use in a project with the number of events that carry it; archived or not-archived events as asked. */
+export async function projectTags(ctx: Ctx, projectId: number, archived: boolean): Promise<{ tag: string; count: number }[]> {
+  const { results } = await ctx.db
+    .prepare(
+      `SELECT t.tag AS tag, COUNT(*) AS count FROM event_tags t JOIN events e ON e.id = t.event_id
+       WHERE e.project_id = ? AND (e.archived_at IS NOT NULL) = ? GROUP BY t.tag ORDER BY t.tag`,
+    )
+    .bind(projectId, archived ? 1 : 0)
+    .all<{ tag: string; count: number }>();
+  return results;
+}
+
+/** How many events of a project are archived (for the "Archived (n)" link). */
+export async function countArchived(ctx: Ctx, projectId: number): Promise<number> {
+  return (await ctx.db.prepare(`SELECT COUNT(*) AS n FROM events WHERE project_id = ? AND archived_at IS NOT NULL`).bind(projectId).first<{ n: number }>())!.n;
 }

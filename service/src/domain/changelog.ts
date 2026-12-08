@@ -3,13 +3,13 @@ import type { Actor } from '../types';
 import { actorLabel } from '../types';
 
 export type ChangeKind =
-  | 'message.sent' | 'message.delivered' | 'message.deferred' | 'message.acknowledged' | 'message.withdrawn' | 'message.escalated'
+  | 'message.sent' | 'message.delivered' | 'message.deferred' | 'message.acknowledged' | 'message.withdrawn' | 'message.escalated' | 'message.superseded'
   | 'hold.placed' | 'hold.acknowledged' | 'hold.released'
   | 'approval.requested' | 'approval.approved' | 'approval.objected' | 'approval.cleared'
   | 'merge.refused' | 'merge.recorded' | 'override.used'
   | 'github.status'
   | 'todo.added' | 'todo.claimed' | 'todo.released' | 'todo.completed' | 'todo.edited' | 'todo.deleted'
-  | 'event.added' | 'event.updated' | 'event.moved' | 'event.cancelled'
+  | 'event.added' | 'event.updated' | 'event.moved' | 'event.cancelled' | 'event.restored' | 'events.archived'
   | 'scratchpad.appended' | 'scratchpad.edited' | 'scratchpad.cleared'
   | 'document.saved' | 'document.deleted'
   | 'data.put' | 'data.deleted'

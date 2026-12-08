@@ -14,6 +14,9 @@ Echo is the channel for messages between orchestrators, for PR holds, for merge 
 - Put long content in a document (`echo_doc_save`) and name the document in the message. A message body is limited to 8,192 bytes.
 - Pass a `request_id` on every `echo_send_message` that matters (a short id you choose, 1-64 characters of letters, digits, `.`, `_`, `:`, `-`, for example `ack-pr-42-1`; use a new one for each distinct message). If the send fails or you cannot tell whether it arrived (a dropped connection, a timeout), send again with the SAME `request_id` and the same body: Echo stores nothing twice and answers with the original `message_id` and `duplicate: true`. The same `request_id` with a different body is refused (`REQUEST_ID_REUSED`); a new message needs a new `request_id`. A retry also returns the original even if you have since withdrawn it, so check `echo_message_status` if you withdrew it.
 - Without a `request_id`, a failed send may or may not have been stored. Check `echo_message_status` before you send again, so you neither duplicate it nor treat it as sent when it was not.
+- Answer a message with `reply_to` (the id of a message you sent or received in that project). The reply joins that message's thread; `to` is still required, usually the sender of the message you answer. Every send returns a `thread_id`.
+- To fix a message others may have read, send the corrected message with `supersedes` (the id of your own earlier plain message) instead of withdrawing it. The old one then shows "superseded by" the new one and stops waiting for acknowledgments or escalating. The correction must go to everyone the old one went to (or `all`), keeps the old message's thread, and is its own message: set `requires_ack` on it if you still need an answer. A message can be corrected once; correct the correction if it is wrong again. Withdrawing a correction does not bring the old message back.
+- `reply_to` and `supersedes` are part of a `request_id` retry: the same `request_id` with a different `reply_to` or `supersedes` is refused (`REQUEST_ID_REUSED`).
 - Never supply a time. Echo stamps every record. When you need to know what time it is, trust Echo's time, not your own clock or your machine's.
 
 ### Shared data (facts both agents act on)
@@ -36,6 +39,8 @@ Use shared data (`echo_data_*`) for facts more than one orchestrator reads or ac
 - Read your inbox when the hook shows you new messages.
 - Acknowledge a message (`echo_ack_message`) only when you have read it and handled it.
 - If you cannot handle a message yet, defer it (`echo_defer_message`) with the number of minutes and a reason. Do not acknowledge a message you have not handled.
+- A message marked `supersededBy` was corrected: read and answer the newer message; acknowledging or deferring the old one is refused (`MESSAGE_SUPERSEDED`). Corrected messages are left out of your inbox unless you ask for history.
+- `echo_threads` lists your conversations (a first message plus replies or corrections) that still wait on you or were active in the last week. Read one whole conversation, including what you sent, with `echo_inbox` and `thread` set to its `thread_id` (any message id in it works). It is read-only for what you sent.
 - An idle agent sees nothing until its next hook, so check your inbox when you resume work.
 
 ### Waiting for a reply while idle
@@ -81,6 +86,11 @@ In Claude Code, run it with the Bash tool's `run_in_background`. Use `run_in_bac
 - When you are asked to approve a merge, look at the PR, then approve (`echo_approve_merge`) or object (`echo_object_merge`) with a reason. An objection becomes a blocking hold.
 - Check `echo_pending_approvals` when you resume work.
 - Rescheduling a merge clears its approvals. Ask for them again.
+
+### Calendar tags and cleanup
+
+- Give calendar events `tags` (up to 8 short lowercase labels, letters, digits and hyphens, for example `merge`, `rollout`, `correction`, `docs`, `report`, `deploy`). The owner sees each tag in its own colour and can filter by it. `echo_calendar_update` with `tags` replaces the whole set; `tags: []` removes them.
+- `echo_calendar_list` no longer returns cancelled events unless you pass `include_cancelled: true`, and leaves out events the owner archived ("clear past events" on the admin page) unless you pass `include_archived: true`. Pass `tag` to list one tag only.
 
 ### Shared to-dos
 

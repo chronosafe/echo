@@ -65,7 +65,7 @@ export async function runEscalations(ctx: Ctx, fetchFn: typeof fetch = fetch, ma
        JOIN projects p ON p.id = m.project_id
        LEFT JOIN events e ON m.kind = 'approval_request' AND e.id = m.ref_id
        WHERE m.escalate_at <= ?1 AND r.acked_at IS NULL AND r.escalated_at IS NULL
-         AND m.withdrawn_at IS NULL
+         AND m.withdrawn_at IS NULL AND m.superseded_by IS NULL
          AND (r.deferred_until IS NULL OR r.deferred_until <= ?1)
          AND (m.kind <> 'approval_request' OR (e.id IS NOT NULL AND e.merged_at IS NULL AND e.cancelled_at IS NULL))
        ORDER BY m.escalate_at, m.id, r.agent_id

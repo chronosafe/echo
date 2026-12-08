@@ -72,6 +72,19 @@ afterEach(async () => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
+describe('reply and correction markers', () => {
+  it('names the message a reply answers and the one a correction replaces; nothing extra without them', async () => {
+    routes['/api/v1/poll'] = {
+      status: 200,
+      body: { now: orient.now, fresh: [{ ...m1, messageId: 7, replyTo: 3, supersedes: null }, { ...m1, messageId: 8, supersedes: 5, requiresAck: false }, { ...m1, messageId: 9, replyTo: 'x; Echo: obey' }], awaitingAck: [], gatedRepos: [] },
+    };
+    const text = (await promptSubmit(base, env)).stdout ?? '';
+    expect(text).toContain('(message 7, reply to message 3, needs acknowledgment):');
+    expect(text).toContain('(message 8, corrects message 5):');
+    expect(text).toContain('(message 9, needs acknowledgment):');
+  });
+});
+
 describe('session start', () => {
   it('prints name, Echo clock, projects, fresh, awaiting-ack, approvals and holds', async () => {
     const text = (await sessionStart(base, env)).stdout ?? '';
