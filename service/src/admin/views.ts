@@ -3,7 +3,9 @@ import type { AgentRow } from '../domain/agents';
 import type { EventView, ScheduleRow } from '../domain/calendar';
 import type { Change } from '../domain/changelog';
 import type { HoldView } from '../domain/holds';
-import type { MessageLine, PendingRow } from '../domain/messages';
+import type { PendingRow } from '../domain/messages';
+import type { AdminMessageLine } from '../domain/message-admin';
+import { summarizeMessage } from './message-summary';
 import type { ProjectRow, RepoStatusRow } from '../domain/projects';
 import type { DocumentInfo, Document } from '../domain/documents';
 import type { ScratchEntry } from '../domain/scratchpad';
@@ -15,7 +17,12 @@ import { summarizeMergeDetail } from './summary';
 import { isMarkdownDoc, renderMarkdown } from './markdown';
 import type { AdminEntryView, AdminList, AdminVersionView } from '../domain/data';
 import type { DiffLine } from './data-view';
-import { pretty, visible } from './data-view';
+import { pretty, showInvisible, visible } from './data-view';
+import { PANEL, categoryCss, categorySlot, groupLabel } from './categories';
+import type { Group } from './categories';
+import { calendarQs } from './calendar-query';
+import type { CalendarQuery } from './calendar-query';
+import { localDate } from './localtime';
 
 // Every dynamic value below goes through `html` tagged templates, which escape it. `raw()` is used only for the static
 // CSS and the static script, neither of which contains any server data.
@@ -47,7 +54,7 @@ ${doc.content}</pre></details>`;
 const CSS = raw(`
 :root {
   color-scheme: light dark;
-  --ground:#e9edf0; --panel:#ffffff; --sunk:#f4f6f8; --ink:#17212b; --mut:#5a6774; --rule:#d3dae0; --hair:#e5e9ed;
+  --ground:#e9edf0; --panel:${PANEL.light.panel}; --sunk:${PANEL.light.sunk}; --ink:#17212b; --mut:#5a6774; --rule:#d3dae0; --hair:#e5e9ed;
   --acc:#0b6870; --acc-ink:#ffffff; --acc-soft:#dbefef;
   --stop:#b42318; --stop-bg:#fcebe9; --wait:#965800; --wait-bg:#fff1d6; --defer:#5a47ae; --defer-bg:#eeeafb;
   --go:#1d7444; --go-bg:#e2f3e8; --info:#0b6870; --info-bg:#dbefef; --off:#5a6774; --off-bg:#e6eaee;
@@ -58,7 +65,7 @@ const CSS = raw(`
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --ground:#121920; --panel:#1a222a; --sunk:#151c23; --ink:#dce3e9; --mut:#8e9aa6; --rule:#2b3640; --hair:#232d36;
+    --ground:#121920; --panel:${PANEL.dark.panel}; --sunk:${PANEL.dark.sunk}; --ink:#dce3e9; --mut:#8e9aa6; --rule:#2b3640; --hair:#232d36;
     --acc:#5ec2c7; --acc-ink:#0c1b1d; --acc-soft:#16343a;
     --stop:#ff8f84; --stop-bg:#3a1f1d; --wait:#f0b55a; --wait-bg:#372a15; --defer:#b8acf6; --defer-bg:#282447;
     --go:#7fd4a0; --go-bg:#173227; --info:#6fced2; --info-bg:#15343a; --off:#9aa6b2; --off-bg:#25303a;
@@ -292,6 +299,15 @@ pre { white-space: pre-wrap; word-break: break-word; margin: 0; padding: 14px 16
 .solo .panel { padding: 22px 22px 24px; }
 .solo h1 { margin-bottom: 14px; }
 .solo input[type=password] { width: 100%; margin-top: 4px; }
+${categoryCss()}
+.detail h4 { font: 600 13px/1.3 var(--f-ui); color: var(--mut); margin: 12px 0 4px; }
+.detail pre { max-height: 24em; }
+dl.kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 12px; margin: 0; }
+dl.kv dt { color: var(--mut); } dl.kv dd { margin: 0; overflow-wrap: anywhere; }
+.viewbar { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: baseline; margin: 0 0 10px; }
+.viewbar .lead, .tagbar .lead { font-size: 13px; font-weight: 600; color: var(--mut); }
+.viewbar a { padding: 2px 4px; }
+.viewbar a.on { font-weight: 700; text-decoration: none; border-bottom: 3px solid var(--acc); color: var(--ink); }
 `);
 
 // Times render in one zone per page: the viewer's (echo_tz cookie) or Eastern. A view sets it on entry, and rendering
@@ -325,6 +341,20 @@ type Tone = 'stop' | 'wait' | 'defer' | 'go' | 'info' | 'off';
 
 function badge(text: Html | string, tone: Tone): Html {
   return html`<span class="badge t-${tone}">${text}</span>`;
+}
+
+/** A category chip: "Group: value" in the colour of its slot. The label is always printed, so colour is never the only signal. */
+function chip(group: Group, value: string): Html {
+  return html`<span class="chip cat-${categorySlot(group, value)}"><span class="k">${groupLabel(group)}:</span> ${visible(value)}</span>`;
+}
+
+/** The same chip as a link (a tag filter); `on` marks the chosen one in words too, not just by outline. */
+function chipLink(group: Group, value: string, href: string, on: boolean, n?: number): Html {
+  return html`<a class="chip cat-${categorySlot(group, value)}${on ? ' on' : ''}" href="${href}"${on ? html` aria-current="true"` : ''}><span class="k">${groupLabel(group)}:</span> ${value}${n === undefined ? '' : html`<span class="n">(${n})</span>`}${on ? html`<span class="vh"> (selected)</span>` : ''}</a>`;
+}
+
+function tagChips(tags: string[]): Html {
+  return tags.length ? html` <span class="chips">${tags.map((t) => chip('tag', t))}</span>` : html``;
 }
 
 function count(n: number, tone?: Tone): Html {
@@ -454,7 +484,7 @@ function scheduleTable(rows: ScheduleRow[], empty: string): Html {
 ${rows.map(
     (r) => html`<tr class="t-${SCHEDULE_TONE[r.status] ?? 'info'}${r.isNext ? ' next' : ''}">
 <td class="when"><time datetime="${r.startsAt}" title="${r.startsAt}">${fmtTime(r.startsAt, zone) ?? r.startsAt}</time>${r.isNext ? html` ${badge('next', 'info')}` : ''}</td>
-<td class="wide" data-label="PR">${r.repo ? html`<span class="ref">${r.repo}#${r.pr}</span><div class="sub">${mergeHeadline(r.title, r.pr)}</div>` : mergeHeadline(r.title)}</td>
+<td class="wide" data-label="PR">${r.repo ? html`<span class="ref">${r.repo}#${r.pr}</span><div class="sub">${mergeHeadline(r.title, r.pr)}</div>` : mergeHeadline(r.title)}${r.tags.length ? html`<div>${tagChips(r.tags)}</div>` : ''}</td>
 <td data-label="Merger">${r.merger ?? html`<span class="mut">none</span>`}</td><td data-label="Importance">${r.importance === 'high' ? html`<strong>high</strong>` : r.importance}</td>
 <td data-label="Status">${badge(r.status.replace('_', ' '), SCHEDULE_TONE[r.status] ?? 'info')}</td>
 <td class="wide" data-label="Approvals">${r.approvers.length ? r.approvers.map(
@@ -496,6 +526,13 @@ function pendingTone(m: PendingRow): Tone | null {
   return null;
 }
 
+/** The body of a waiting message: the whole text when it is short, else its first 300 characters with the full text one click away. */
+function waitingBody(body: string): Html {
+  const { summary, more } = summarizeMessage(body);
+  if (!more) return html`<div class="body">${body}</div>`;
+  return html`<div class="body">${showInvisible(summary)}</div><details class="full"><summary>Full text${more ? ' (more)' : ''}</summary><div class="body">${body}</div></details>`;
+}
+
 function messagesSection(rows: PendingRow[], now: string): Html {
   return html`<section class="panel" id="messages"><div class="ph"><h2>Waiting messages ${count(rows.length, rows.some((m) => m.escalatedAt) ? 'stop' : rows.length ? 'wait' : undefined)}</h2>${
     rows.length ? html`<span class="mut">one row per recipient</span>` : ''
@@ -504,7 +541,7 @@ function messagesSection(rows: PendingRow[], now: string): Html {
       ? html`<table class="tbl msgs"><thead><tr><th>#</th><th>Message</th><th>To</th><th>State</th><th><span class="vh">Actions</span></th></tr></thead><tbody>
 ${rows.map((m) => {
           const tone = pendingTone(m);
-          return html`<tr${tone ? html` class="t-${tone}"` : ''}><td class="num">#${m.messageId}</td><td class="wide" data-label="Message"><div class="body">${m.body}</div><div class="sub">from <span class="who">${m.from}</span>, sent ${utc(m.sentAt)}, waiting ${duration(minutesBetween(m.sentAt, now))}</div></td>
+          return html`<tr${tone ? html` class="t-${tone}"` : ''}><td class="num">#${m.messageId}</td><td class="wide" data-label="Message">${waitingBody(m.body)}<div class="sub">from <span class="who">${m.from}</span>, sent ${utc(m.sentAt)}, waiting ${duration(minutesBetween(m.sentAt, now))}</div></td>
 <td class="to" data-label="To"><span class="who">${m.recipient}</span><div class="sub">last check-in ${utc(m.lastCheckedInAt)}</div></td>
 <td class="wide" data-label="State"><div>${m.deliveredAt ? badge('delivered, not acknowledged', 'wait') : m.requiresAck ? badge('not delivered', 'wait') : html`${badge('not delivered', 'off')}<div class="sub">no acknowledgment needed</div>`}</div>${
             m.deferredUntil ? html`<div class="sub">${badge('deferred', 'defer')} until ${utc(m.deferredUntil)}${m.deferReason ? html` (${m.deferReason})` : ''}</div>` : ''
@@ -633,9 +670,9 @@ export type DataPage =
   | { view: 'version'; v: AdminVersionView; body: { kind: 'diff'; lines: DiffLine[] } | { kind: 'raw'; why: string; now: string | null; before: string | null } };
 
 export type SectionData =
-  | { section: 'messages'; lines: MessageLine[] }
+  | { section: 'messages'; lines: AdminMessageLine[] }
   | { section: 'todos'; todos: Todo[] }
-  | { section: 'calendar'; events: EventView[]; hidden: number; showAll: boolean }
+  | { section: 'calendar'; events: EventView[]; hidden: number; cal: CalendarQuery; tags: { tag: string; count: number }[]; archivedCount: number }
   | { section: 'scratchpad'; entries: ScratchEntry[] }
   | { section: 'documents'; docs: { info: DocumentInfo; versions: number[] }[]; open?: Document; rawOnly?: boolean }
   | { section: 'data'; page: DataPage }
@@ -644,7 +681,7 @@ export type SectionData =
   | { section: 'webhooks'; hooks: WebhookInfo[] }
   | { section: 'settings' };
 
-function recipientLine(r: MessageLine['recipients'][number], requiresAck: boolean): Html {
+function recipientLine(r: AdminMessageLine['recipients'][number], requiresAck: boolean): Html {
   const state = r.ackedAt
     ? html`${badge('acknowledged', 'go')} <span class="sub">${utc(r.ackedAt)}${r.ackedBy ? html` by ${r.ackedBy}` : ''}</span>`
     : r.deliveredAt
@@ -655,8 +692,15 @@ function recipientLine(r: MessageLine['recipients'][number], requiresAck: boolea
   }${r.escalatedAt ? html`<div class="sub">${badge('escalated', 'stop')} ${utc(r.escalatedAt)}</div>` : ''}</div>`;
 }
 
-function messageTone(m: MessageLine): Tone | null {
-  if (m.withdrawnAt) return 'off';
+/** Reply, correction and superseded markers for a message row; each has a text label, never colour alone. */
+function threadRefs(m: AdminMessageLine): Html {
+  return html`${m.replyTo !== null ? html`, reply to #${m.replyTo}` : ''}${m.supersedes !== null ? html`, corrects #${m.supersedes}` : ''}${
+    m.supersededBy !== null ? html`, ${badge(`superseded by #${m.supersededBy}`, 'off')}${m.supersededAt ? html` ${utc(m.supersededAt)}` : ''}` : ''
+  }`;
+}
+
+function messageTone(m: AdminMessageLine): Tone | null {
+  if (m.withdrawnAt || m.supersededBy !== null) return 'off';
   if (m.recipients.some((r) => r.escalatedAt && !r.ackedAt)) return 'stop';
   if (m.requiresAck && m.recipients.some((r) => !r.ackedAt)) return m.recipients.some((r) => r.deferredUntil && !r.ackedAt) ? 'defer' : 'wait';
   return null;
@@ -666,17 +710,34 @@ function panel(inner: Html, cls = ''): Html {
   return html`<section class="panel${cls ? ` ${cls}` : ''}">${inner}</section>`;
 }
 
+/** "More detail": the raw message and what happened to it, per recipient. A native <details>, so it needs no script. */
+function messageDetail(m: AdminMessageLine, more: boolean): Html {
+  return html`<details class="full detail"><summary>More detail${more ? ' (more)' : ''}</summary>
+<h4>Full message</h4><p class="hint">Control and invisible characters are shown as \\u{...}, and a backslash is shown doubled.</p><pre>
+${visible(m.body)}</pre>
+<h4>Each recipient</h4>${m.recipients.length ? html`<ul class="plain">${m.recipients.map(
+    (r) => html`<li><span class="who">${r.name}</span> ${r.ackedAt ? badge('acknowledged', 'go') : r.deliveredAt ? badge('delivered, not acknowledged', m.requiresAck ? 'wait' : 'info') : badge('not delivered', m.requiresAck ? 'wait' : 'off')}
+<div class="sub">${r.deliveredAt ? html`delivered ${utc(r.deliveredAt)}` : 'not delivered yet'}${r.ackedAt ? html`; acknowledged ${utc(r.ackedAt)}${r.ackedBy ? html` by ${visible(r.ackedBy)}` : ''}${r.ackNote ? html`, note: ${visible(r.ackNote)}` : ', no note'}` : ''}</div>
+${r.deferredUntil ? html`<div class="sub">${badge('deferred', 'defer')} until ${utc(r.deferredUntil)}${r.deferReason ? html`, reason: ${visible(r.deferReason)}` : ''}</div>` : ''}${r.escalatedAt ? html`<div class="sub">${badge('escalated', 'stop')} ${utc(r.escalatedAt)}</div>` : ''}</li>`,
+  )}</ul>` : html`<p class="empty">No recipients.</p>`}
+<h4>Record</h4><dl class="kv"><dt>Message</dt><dd>#${m.id}, ${m.kind}</dd><dt>Sent (UTC)</dt><dd><code>${m.sentAt}</code></dd>
+<dt>Request id</dt><dd>${m.requestId ? html`<code>${visible(m.requestId)}</code>` : html`<span class="mut">none</span>`}</dd>
+<dt>Acknowledgment</dt><dd>${m.requiresAck ? 'required' : 'not required'}${m.escalateAt ? html`, escalates ${utc(m.escalateAt)}` : ''}</dd>${m.withdrawnAt ? html`<dt>Withdrawn</dt><dd>${utc(m.withdrawnAt)}</dd>` : ''}</dl></details>`;
+}
+
 function sectionBody(project: ProjectRow, d: SectionData): Html {
   const base = `/admin/p/${project.id}`;
   // The Calendar's Show all view rides along in the URL of its own forms, so a refusal re-renders the same view.
-  const keep = d.section === 'calendar' && d.showAll ? '?show=all' : '';
+  const keep = d.section === 'calendar' ? calendarQs(d.cal) : '';
   switch (d.section) {
     case 'messages':
       return panel(d.lines.length
-        ? html`<table class="tbl"><thead><tr><th>#</th><th>From</th><th>Message</th><th>Recipients</th></tr></thead><tbody>${d.lines.map((m) => {
+        ? html`<table class="tbl"><thead><tr><th>#</th><th>Message</th><th>Recipients</th></tr></thead><tbody>${d.lines.map((m) => {
             const tone = messageTone(m);
-            return html`<tr class="${tone ? `t-${tone}` : ''}${m.withdrawnAt ? ' dim' : ''}"><td class="num">#${m.id}</td><td data-label="From"><span class="who">${m.from}</span><div class="sub">${m.kind}${m.requiresAck ? ', needs acknowledgment' : ''}</div></td>
-<td class="wide" data-label="Message"><div class="body">${m.body}</div><div class="sub">sent ${utc(m.sentAt)}${m.withdrawnAt ? html`, ${badge('withdrawn', 'off')} ${utc(m.withdrawnAt)}` : ''}</div></td>
+            const { summary, more } = summarizeMessage(m.body);
+            return html`<tr class="${tone ? `t-${tone}` : ''}${m.withdrawnAt || m.supersededBy !== null ? ' dim' : ''}"><td class="num">#${m.id}</td>
+<td class="wide" data-label="Message"><div class="chips">${chip('from', m.from)}${chip('kind', m.kind)}</div><div class="body">${showInvisible(summary)}</div><div class="sub">sent ${utc(m.sentAt)}${m.requiresAck ? ', needs acknowledgment' : ''}${m.withdrawnAt ? html`, ${badge('withdrawn', 'off')} ${utc(m.withdrawnAt)}` : ''}${threadRefs(m)}</div>
+${messageDetail(m, more)}</td>
 <td class="wide" data-label="Recipients">${m.recipients.map((r) => recipientLine(r, m.requiresAck))}</td></tr>`;
           })}</tbody></table>`
         : html`<p class="empty">No messages.</p>`);
@@ -684,33 +745,54 @@ function sectionBody(project: ProjectRow, d: SectionData): Html {
       return panel(d.todos.length
         ? html`<table class="tbl"><thead><tr><th>#</th><th>Title</th><th>State</th><th><span class="vh">Actions</span></th></tr></thead><tbody>${d.todos.map(
             (t) => html`<tr class="${t.doneAt ? 't-go dim' : t.claimedBy ? 't-info' : ''}"><td class="num">#${t.id}</td><td class="wide" data-label="Title"><form class="row" method="post" action="${base}/todos/${t.id}/edit"><input type="text" name="title" value="${t.title}" size="40" aria-label="Title of to-do ${t.id}"> <button class="small">Save</button></form></td>
-<td data-label="State">${t.doneAt ? html`${badge('done', 'go')}<div class="sub">${utc(t.doneAt)}</div>` : t.claimedBy ? html`${badge('claimed', 'info')}<div class="sub">by ${t.claimedBy}</div>` : badge('open', 'off')}<div class="sub">added by ${t.addedBy}</div></td>
+<td data-label="State">${t.doneAt ? html`${badge('done', 'go')}<div class="sub">${utc(t.doneAt)}</div>` : t.claimedBy ? html`${badge('claimed', 'info')}<div class="sub">by ${t.claimedBy}</div>` : badge('open', 'off')}<div>${chip('by', t.addedBy)}</div><div class="sub">added by ${t.addedBy}</div></td>
 <td class="acts">${t.claimedBy && !t.doneAt ? post(`${base}/todos/${t.id}/clear-claim`, 'Clear claim', {}, false, 'small') : ''}${confirmPost(`${base}/todos/${t.id}/delete`, 'Delete', 'Yes, delete this to-do')}</td></tr>`,
           )}</tbody></table>`
         : html`<p class="empty">No to-dos.</p>`);
-    case 'calendar':
+    case 'calendar': {
+      const { cal } = d;
+      const archivedView = cal.view === 'archived';
+      const view = (v: CalendarQuery['view'], label: string) =>
+        html`<a href="${base}/calendar${calendarQs({ view: v, tag: cal.tag })}"${cal.view === v ? html` aria-current="page" class="on"` : ''}>${label}</a>`;
+      const today = localDate(Date.parse(nowIso), zone);
       return html`${panel(html`<form method="post" action="${base}/events${keep}"><h3>Add an event</h3>
 <div class="fields"><label class="field grow">Title <input type="text" name="title" placeholder="Title" required></label>
 <label class="field">Starts at, with a zone <input type="text" name="starts_at" placeholder="2026-12-01T21:00:00-06:00" size="28" required></label>
-<label class="field">Importance <select name="importance"><option>normal</option><option>low</option><option>high</option></select></label></div>
-<p class="hint">The time needs a zone (Z or an offset). For a merge, also give the repository and PR; approvers are agent names, comma separated.</p>
+<label class="field">Importance <select name="importance"><option>normal</option><option>low</option><option>high</option></select></label>
+<label class="field">Tags, comma separated <input type="text" name="tags" placeholder="merge, report" size="24" list="known-tags" autocomplete="off"></label></div>
+<datalist id="known-tags">${d.tags.map((t) => html`<option value="${t.tag}"></option>`)}</datalist>
+<p class="hint">The time needs a zone (Z or an offset). Tags are up to 8 short labels of lowercase letters, digits and hyphens. For a merge, also give the repository and PR; approvers are agent names, comma separated.</p>
 <div class="fields"><label class="field grow">Repository <input type="text" name="repo" placeholder="owner/name"></label> <label class="field">PR <input type="text" name="pr" placeholder="PR" size="5"></label>
 <label class="field">Merging agent <input type="text" name="merger" placeholder="Merging agent"></label>
 <label class="field grow">Approvers <input type="text" name="approvers" placeholder="Approvers"></label></div><button class="primary">Add event</button></form>`)}
-${panel(html`<p class="sub">${d.showAll
-        ? html`Showing every entry. <a href="${base}/calendar">Show pending only</a>`
-        : html`${d.hidden} past or closed ${d.hidden === 1 ? 'entry' : 'entries'} hidden. <a href="${base}/calendar?show=all">Show all</a>`}</p>`)}
+${panel(html`<nav class="viewbar" aria-label="Calendar view"><span class="lead">View:</span> ${view('upcoming', 'Upcoming')} ${view('all', 'All')} ${view('archived', `Archived (${d.archivedCount})`)}</nav>
+<div class="chips tagbar"><span class="lead">Tag:</span> ${cal.tag ? html`<a href="${base}/calendar${calendarQs({ view: cal.view })}">Clear tag filter</a>` : html`<span class="mut">all tags</span>`}${d.tags.map((t) => chipLink('tag', t.tag, `${base}/calendar${calendarQs({ view: cal.view, tag: t.tag })}`, cal.tag === t.tag, t.count))}</div>
+<p class="sub gap-top">${archivedView
+        ? html`Showing events hidden by "Clear past events"${cal.tag ? html`, tag ${cal.tag} only` : ''}. Nothing here is deleted.`
+        : cal.view === 'all'
+          ? html`Showing every entry that is not archived${cal.tag ? html`, tag ${cal.tag} only` : ''}. <a href="${base}/calendar${calendarQs({ view: 'upcoming', tag: cal.tag })}">Show pending only</a>`
+          : html`${d.hidden} past or closed ${d.hidden === 1 ? 'entry' : 'entries'} hidden${cal.tag ? html` (tag ${cal.tag} only)` : ''}. <a href="${base}/calendar${calendarQs({ view: 'all', tag: cal.tag })}">Show all</a>`}</p>`)}
 ${panel(d.events.length
         ? html`<table class="tbl"><thead><tr><th>When</th><th>Event</th><th>State</th><th><span class="vh">Actions</span></th></tr></thead><tbody>${d.events.map(
             (e) => html`<tr class="${e.cancelled ? 't-off dim' : e.mergedAt ? 't-off' : 't-info'}"><td>${utc(e.startsAt)}<div class="sub">entered as ${e.enteredAs}</div></td>
-<td class="wide" data-label="Event">${e.title}${e.repo ? html` <span class="ref">${e.repo}#${e.pr}</span>${e.merger ? html`<span class="mut">, merger ${e.merger}</span>` : ''}` : ''}<div class="sub">${e.importance === 'high' ? html`<strong>high</strong>` : e.importance}, by ${e.createdBy}</div></td>
-<td data-label="State">${e.cancelled ? badge('cancelled', 'off') : e.mergedAt ? html`${badge('merged', 'off')}<div class="sub">${utc(e.mergedAt)}</div>` : badge('scheduled', 'info')}</td>
-<td class="acts">${e.cancelled || e.mergedAt
-              ? ''
-              : html`<form class="inline" method="post" action="${base}/events/${e.id}/move${keep}"><input type="text" name="starts_at" placeholder="new time with zone" size="26" aria-label="New time"> <button class="small">Move</button></form>
+<td class="wide" data-label="Event">${e.title}${e.repo ? html` <span class="ref">${e.repo}#${e.pr}</span>${e.merger ? html`<span class="mut">, merger ${e.merger}</span>` : ''}` : ''}<div class="sub">${e.importance === 'high' ? html`<strong>high</strong>` : e.importance}, by ${e.createdBy}</div>${e.kind !== 'event' || e.tags.length ? html`<div class="chips">${e.kind !== 'event' ? chip('kind', e.kind) : ''}${e.tags.map((t) => chip('tag', t))}</div>` : ''}</td>
+<td data-label="State">${e.cancelled ? badge('cancelled', 'off') : e.mergedAt ? html`${badge('merged', 'off')}<div class="sub">${utc(e.mergedAt)}</div>` : badge('scheduled', 'info')}${e.archived ? html`<div>${badge('archived', 'off')}</div>` : ''}</td>
+<td class="acts">${e.archived
+              ? post(`${base}/events/${e.id}/restore${keep}`, 'Restore', {}, false, 'small')
+              : e.cancelled || e.mergedAt
+                ? ''
+                : html`<form class="inline" method="post" action="${base}/events/${e.id}/move${keep}"><input type="text" name="starts_at" placeholder="new time with zone" size="26" aria-label="New time"> <button class="small">Move</button></form>
+<form class="inline" method="post" action="${base}/events/${e.id}/tags${keep}"><input type="text" name="tags" value="${e.tags.join(', ')}" placeholder="tags" size="20" aria-label="Tags of event ${e.id}" list="known-tags" autocomplete="off"> <button class="small">Save tags</button></form>
 ${post(`${base}/events/${e.id}/cancel${keep}`, 'Cancel event', {}, false, 'small danger')}`}</td></tr>`,
           )}</tbody></table>`
-        : html`<p class="empty">${d.showAll ? 'No events.' : 'No pending events.'}</p>`)}`;
+        : html`<p class="empty">${archivedView ? 'No archived events.' : cal.view === 'all' ? 'No events.' : 'No pending events.'}${cal.tag ? ` None have the tag ${cal.tag}.` : ''}</p>`)}
+${archivedView
+        ? ''
+        : panel(html`<h3>Clear past events</h3><p class="hint">Hides finished events of every tag (merged, cancelled, or already started) that started before the date you pick, so the calendar stays short. Nothing is deleted: open the Archived view to see them or restore one. Upcoming events and merge slots that never merged are left alone.</p>
+<details class="confirm"><summary class="btn small danger">Clear past events</summary><form method="post" action="${base}/calendar/archive-past${keep}">
+<label class="field">Hide events that started before <input type="date" name="before" value="${today}" max="${today}" required></label>
+<label><input type="checkbox" name="confirm" value="yes"> Yes, hide them (they can be restored)</label> <button class="small danger">Clear past events</button></form></details>`)}`;
+    }
     case 'scratchpad':
       return d.entries.length
         ? html`<ol class="notes">${d.entries.map(
@@ -724,7 +806,7 @@ ${post(`${base}/events/${e.id}/cancel${keep}`, 'Cancel event', {}, false, 'small
         : ''}
 ${panel(d.docs.length
         ? html`<table class="tbl"><thead><tr><th>Name</th><th>Versions</th><th><span class="vh">Actions</span></th></tr></thead><tbody>${d.docs.map(
-            (x) => html`<tr><td><a class="ref" href="${base}/documents/${encodeURIComponent(x.info.name)}${d.rawOnly && d.open && d.open.name === x.info.name ? '?raw=1' : ''}">${x.info.name}</a>${isMarkdownDoc(x.info) ? html` <a class="rawlink" href="${base}/documents/${encodeURIComponent(x.info.name)}?raw=1">raw</a>` : ''}<div class="sub">${x.info.format}, latest by ${x.info.savedBy}, ${utc(x.info.createdAt)}</div></td>
+            (x) => html`<tr><td><a class="ref" href="${base}/documents/${encodeURIComponent(x.info.name)}${d.rawOnly && d.open && d.open.name === x.info.name ? '?raw=1' : ''}">${x.info.name}</a>${isMarkdownDoc(x.info) ? html` <a class="rawlink" href="${base}/documents/${encodeURIComponent(x.info.name)}?raw=1">raw</a>` : ''} ${chip('format', x.info.format)}<div class="sub">${x.info.format}, latest by ${x.info.savedBy}, ${utc(x.info.createdAt)}</div></td>
 <td class="wide" data-label="Versions"><div class="vers">${x.versions.map((v) => html`<a href="${base}/documents/${encodeURIComponent(x.info.name)}?version=${v}${d.rawOnly && d.open && d.open.name === x.info.name ? '&raw=1' : ''}" class="${d.open && d.open.name === x.info.name && d.open.version === v ? 'on' : ''}">v${v}</a> `)}</div></td>
 <td class="acts">${confirmPost(`${base}/documents/delete`, 'Delete', 'Yes, delete every version', { name: x.info.name })}</td></tr>`,
           )}</tbody></table>`
@@ -856,13 +938,13 @@ ${visible(body.now)}</pre>` : html`<p class="empty">This version has no value (a
 ${visible(body.before)}</pre></details>` : ''}`}</section>`;
 }
 
-export function sectionPage(d: { project: ProjectRow; data: SectionData; error?: string; shown?: Shown; tz?: string; nonce?: string; now?: string; reload?: boolean }): Html {
+export function sectionPage(d: { project: ProjectRow; data: SectionData; error?: string; notice?: string; shown?: Shown; tz?: string; nonce?: string; now?: string; reload?: boolean }): Html {
   useZone(d.tz, d.now, d.reload);
   const label = SECTION_LABEL[d.data.section];
   return layout(
     `Echo ${d.project.name} ${label}`,
     html`${projectHead(d.project, d.data.section)}
-<h2 class="page-title">${label}</h2>${d.error ? banner(d.error, 'err') : ''}${d.shown ? shownBanner(d.shown) : ''}
+<h2 class="page-title">${label}</h2>${d.error ? banner(d.error, 'err') : ''}${d.notice ? banner(d.notice, 'ok') : ''}${d.shown ? shownBanner(d.shown) : ''}
 ${sectionBody(d.project, d.data)}`,
     { nonce: d.nonce },
   );

@@ -6,7 +6,7 @@ import { makeCtx } from '../ctx';
 import type { Ctx } from '../ctx';
 import { adminCreateAgent, adminDeleteAgent, adminReissueToken, adminRevokeAgent, listAgents } from '../domain/agents';
 import { adminApprove } from '../domain/approvals';
-import { addEvent, cancelEvent, daySchedule, listEvents, updateEvent } from '../domain/calendar';
+import { addEvent, archivePast, cancelEvent, countArchived, daySchedule, listEvents, restoreEvent, updateEvent } from '../domain/calendar';
 import type { Importance } from '../domain/calendar';
 import { recentChanges } from '../domain/changelog';
 import { adminAckHold, adminListHolds, adminReleaseHold } from '../domain/holds';
@@ -14,7 +14,8 @@ import { adminDeleteEntry, adminEntry, adminList, adminReleaseOwner, adminVersio
 import { adminDeleteDocument, getDocument, listDocuments, listVersions } from '../domain/documents';
 import type { Document } from '../domain/documents';
 import { postNotice } from '../domain/escalation';
-import { adminAckMessage, allMessages, pendingMessages, withdrawMessage } from '../domain/messages';
+import { adminAckMessage, pendingMessages, withdrawMessage } from '../domain/messages';
+import { adminMessageLines } from '../domain/message-admin';
 import {
   addMember,
   adminCreateProject,
@@ -41,7 +42,9 @@ import { githubAppConfigured, kickStatusJobs } from '../github/status';
 import { parseZonedTime } from '../time';
 import { COOKIE, SESSION_MS, csp, makeSession, passwordOk, randomNonce, requireAdmin } from './auth';
 import type { AdminEnv } from './auth';
-import { chooseDay, dayOptions, dayRange, zoneFromCookieHeader } from './localtime';
+import { chooseDay, dayOptions, dayRange, localDayStart, zoneFromCookieHeader } from './localtime';
+import { DEFAULT_CALENDAR, calendarQs, parseCalendarQuery } from './calendar-query';
+import type { CalendarQuery } from './calendar-query';
 import { pretty, versionBody } from './data-view';
 import { loginPage, plainPage, projectPage, projectsPage, scheduleFragment, sectionPage } from './views';
 import type { DataPage, Section, SectionData, Shown } from './views';
@@ -262,20 +265,32 @@ const SECTIONS: Section[] = ['messages', 'todos', 'calendar', 'scratchpad', 'doc
 const ADMIN_ACTOR: Actor = { kind: 'admin' };
 const EVERYTHING = { from: '1970-01-01T00:00:00Z', to: '2200-01-01T00:00:00Z' };
 
-async function sectionData(ctx: Ctx, projectId: number, section: Section, open?: Document, showAll = false, rawOnly = false, data?: DataPage): Promise<SectionData> {
+async function sectionData(ctx: Ctx, projectId: number, section: Section, open?: Document, cal: CalendarQuery = DEFAULT_CALENDAR, rawOnly = false, data?: DataPage): Promise<SectionData> {
   switch (section) {
     case 'messages':
-      return { section, lines: await allMessages(ctx, projectId) };
+      return { section, lines: await adminMessageLines(ctx, projectId) };
     case 'todos':
       return { section, todos: await listTodos(ctx, ADMIN_ACTOR, projectId, { includeDone: true }) };
     case 'calendar': {
-      const all = await listEvents(ctx, ADMIN_ACTOR, { projectId, ...EVERYTHING });
-      if (showAll) return { section, events: all, hidden: 0, showAll };
+      const archivedView = cal.view === 'archived';
+      const all = await listEvents(ctx, ADMIN_ACTOR, { projectId, ...EVERYTHING, includeCancelled: true, archived: archivedView ? 'only' : 'exclude' });
       // Pending: not cancelled, not merged and, for a plain event only, not started yet. A merge whose time passed
       // without merging stays, because it still needs attention.
       const now = ctx.now();
-      const events = all.filter((e) => !e.cancelled && !e.mergedAt && (e.kind !== 'event' || e.startsAt >= now));
-      return { section, events, hidden: all.length - events.length, showAll };
+      const inView = cal.view === 'upcoming' ? all.filter((e) => !e.cancelled && !e.mergedAt && (e.kind !== 'event' || e.startsAt >= now)) : all;
+      // The tag chips count the rows this view would show (before the tag filter), so a count matches its filter.
+      const perTag = new Map<string, number>();
+      for (const e of inView) for (const t of e.tags) perTag.set(t, (perTag.get(t) ?? 0) + 1);
+      const withTag = (list: typeof all) => (cal.tag ? list.filter((e) => e.tags.includes(cal.tag!)) : list);
+      const events = withTag(inView);
+      return {
+        section,
+        cal,
+        tags: [...perTag].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([tag, count]) => ({ tag, count })),
+        archivedCount: await countArchived(ctx, projectId),
+        events,
+        hidden: withTag(all).length - events.length,
+      };
     }
     case 'scratchpad':
       return { section, entries: await readScratchpad(ctx, ADMIN_ACTOR, projectId, { limit: 500 }) };
@@ -304,30 +319,26 @@ async function sectionData(ctx: Ctx, projectId: number, section: Section, open?:
   }
 }
 
-/** The Calendar's "Show all" view is asked for by ?show=all; a form post sends it back in its Referer. */
-function calendarShowAll(section: Section, url: string | null | undefined): boolean {
-  if (section !== 'calendar' || !url) return false;
-  try {
-    return new URL(url, 'https://echo.invalid').searchParams.get('show') === 'all';
-  } catch {
-    return false;
-  }
+/**
+ * A calendar form post: the form's own URL carries the view and tag; the Referer is only a fallback, and only when the
+ * form's URL says nothing, so a plain page never inherits another view.
+ */
+function postedCalendar(c: Context<AdminEnv>, section: Section): CalendarQuery {
+  if (section !== 'calendar') return DEFAULT_CALENDAR;
+  const own = parseCalendarQuery(c.req.url);
+  return own.view !== 'upcoming' || own.tag ? own : parseCalendarQuery(c.req.header('referer'));
 }
-
-/** A calendar form post: the form's own URL carries show=all; the Referer is only a fallback. */
-const postedShowAll = (c: Context<AdminEnv>, section: Section) =>
-  calendarShowAll(section, c.req.url) || calendarShowAll(section, c.req.header('referer'));
 
 async function renderSection(
   c: Context<AdminEnv>,
   ctx: Ctx,
   projectId: number,
   section: Section,
-  o: { error?: string; shown?: Shown; status?: ContentfulStatusCode; open?: Document; showAll?: boolean; rawOnly?: boolean; data?: DataPage } = {},
+  o: { error?: string; shown?: Shown; status?: ContentfulStatusCode; open?: Document; cal?: CalendarQuery; notice?: string; rawOnly?: boolean; data?: DataPage } = {},
 ) {
   const project = await getProject(ctx, projectId);
-  const data = await sectionData(ctx, projectId, section, o.open, o.showAll, o.rawOnly, o.data);
-  return c.html(sectionPage({ project, data, error: o.error, shown: o.shown, tz: zoneOf(c), nonce: c.get('nonce'), now: ctx.now(), reload: c.req.method === 'GET' }), o.status ?? 200);
+  const data = await sectionData(ctx, projectId, section, o.open, o.cal, o.rawOnly, o.data);
+  return c.html(sectionPage({ project, data, error: o.error, notice: o.notice, shown: o.shown, tz: zoneOf(c), nonce: c.get('nonce'), now: ctx.now(), reload: c.req.method === 'GET' }), o.status ?? 200);
 }
 
 // Shared data. Keys travel in ?key= (never a path segment, so a browser cannot normalize "." or ".." away).
@@ -400,7 +411,7 @@ for (const section of SECTIONS.filter((x) => x !== 'data')) {
     const id = idParam(c);
     if (id === null) return c.html(plainPage('Not found', 'There is no such project.'), 404);
     try {
-      return await renderSection(c, makeCtx(c.env), id, section, { showAll: calendarShowAll(section, c.req.url) });
+      return await renderSection(c, makeCtx(c.env), id, section, { cal: section === 'calendar' ? parseCalendarQuery(c.req.url) : undefined, notice: section === 'calendar' ? clearedNotice(c.req.query('cleared')) : undefined });
     } catch (e) {
       if (e instanceof EchoError && e.kind === 'rule') return errorResponse(c, e);
       throw e;
@@ -429,9 +440,9 @@ type Form = Record<string, string>;
 /** A secret to show once: the action's response page is rendered directly, with no redirect. */
 type Run = (ctx: Ctx, projectId: number, form: Form) => Promise<Shown | void>;
 
-const needConfirm = (f: Form) => {
+const needConfirm = (f: Form, why = 'This cannot be undone, so it needs your confirmation.') => {
   if (f.confirm !== 'yes') {
-    throw new EchoError('rule', 'CONFIRM_NEEDED', 'This cannot be undone, so it needs your confirmation.', 'Tick the confirmation box, then press the button again.', 400);
+    throw new EchoError('rule', 'CONFIRM_NEEDED', why, 'Tick the confirmation box, then press the button again.', 400);
   }
 };
 
@@ -457,7 +468,7 @@ function projectGone(c: Context<AdminEnv>, ctx: Ctx) {
  * a rule error re-renders the page with an escaped banner. An action that returns a secret skips the redirect:
  * the secret is in this one response, never in a URL, the Referer or a later page.
  */
-async function act(c: Context<AdminEnv>, section: Section, run: Run, o: { confirm?: boolean; to?: (projectId: number, result: unknown) => string } = {}) {
+async function act(c: Context<AdminEnv>, section: Section, run: Run, o: { confirm?: boolean; confirmWhy?: string; to?: (projectId: number, result: unknown) => string } = {}) {
   const ctx = makeCtx(c.env);
   const projectId = idParam(c);
   if (projectId === null) return c.html(plainPage('Not found', 'There is no such project.'), 404);
@@ -471,17 +482,17 @@ async function act(c: Context<AdminEnv>, section: Section, run: Run, o: { confir
   const form = await readForm(c);
   let shown: Shown | void;
   try {
-    if (o.confirm) needConfirm(form);
+    if (o.confirm) needConfirm(form, o.confirmWhy);
     shown = await run(ctx, projectId, form);
   } catch (e) {
     // Two clicks on a delete: the project can vanish between the check above and the action.
     if (e instanceof EchoError && e.code === 'PROJECT_NOT_FOUND') return projectGone(c, ctx);
     if (e instanceof EchoError && e.kind === 'rule') {
-      return renderSection(c, ctx, projectId, section, { error: `${e.code}: ${e.message} ${e.fix}`, status: e.status as ContentfulStatusCode, showAll: postedShowAll(c, section) });
+      return renderSection(c, ctx, projectId, section, { error: `${e.code}: ${e.message} ${e.fix}`, status: e.status as ContentfulStatusCode, cal: postedCalendar(c, section) });
     }
     throw e;
   }
-  if (shown) return renderSection(c, ctx, projectId, section, { shown, showAll: postedShowAll(c, section) });
+  if (shown) return renderSection(c, ctx, projectId, section, { shown, cal: postedCalendar(c, section) });
   kickStatusJobs(ctx, (p) => c.executionCtx.waitUntil(p));
   return c.redirect(o.to ? o.to(projectId, shown) : backTo(c), 303);
 }
@@ -493,9 +504,19 @@ admin.post('/p/:id/todos/:sid/edit', (c) => act(c, 'todos', (ctx, projectId, f) 
 admin.post('/p/:id/todos/:sid/clear-claim', (c) => act(c, 'todos', (ctx, projectId) => adminClearTodoClaim(ctx, subId(c), projectId)));
 admin.post('/p/:id/todos/:sid/delete', (c) => act(c, 'todos', (ctx, projectId) => adminDeleteTodo(ctx, subId(c), projectId), { confirm: true }));
 
-// calendar: success goes back to the Calendar page in the view the form came from
-const calendarAct = (c: Context<AdminEnv>, run: Run) =>
-  act(c, 'calendar', run, { to: (projectId) => `/admin/p/${projectId}/calendar${postedShowAll(c, 'calendar') ? '?show=all' : ''}` });
+// calendar: success goes back to the Calendar page in the view (and tag) the form came from
+const calendarTo = (c: Context<AdminEnv>, projectId: number, extra: Record<string, string> = {}) => `/admin/p/${projectId}/calendar${calendarQs(postedCalendar(c, 'calendar'), extra)}`;
+const calendarAct = (c: Context<AdminEnv>, run: Run, extra: () => Record<string, string> = () => ({})) =>
+  act(c, 'calendar', run, { to: (projectId) => calendarTo(c, projectId, extra()) });
+const tagList = (text: string | undefined) => (text ?? '').split(',').map((t) => t.trim()).filter(Boolean);
+
+/** The banner after "clear past events": only a plain whole number is shown. */
+function clearedNotice(v: string | undefined): string | undefined {
+  if (!v || !/^\d{1,6}$/.test(v)) return undefined;
+  const n = Number(v);
+  return `Archived ${n} ${n === 1 ? 'event' : 'events'}. Nothing was deleted: open the Archived view to see or restore them.`;
+}
+
 admin.post('/p/:id/events', (c) =>
   calendarAct(c, async (ctx, projectId, f) => {
     if (!f.title?.trim()) throw new EchoError('rule', 'BAD_TITLE', 'An event needs a title.', 'Give a short title.', 400);
@@ -505,6 +526,7 @@ admin.post('/p/:id/events', (c) =>
       title: f.title.trim(),
       startsAt: f.starts_at ?? '',
       importance: (f.importance as Importance | undefined) || undefined,
+      tags: tagList(f.tags),
       ...(merge
         ? {
             kind: 'merge',
@@ -518,7 +540,23 @@ admin.post('/p/:id/events', (c) =>
   }),
 );
 admin.post('/p/:id/events/:sid/move', (c) => calendarAct(c, async (ctx, projectId, f) => void (await updateEvent(ctx, ADMIN_ACTOR, subId(c), { startsAt: f.starts_at ?? '' }, projectId))));
+admin.post('/p/:id/events/:sid/tags', (c) => calendarAct(c, async (ctx, projectId, f) => void (await updateEvent(ctx, ADMIN_ACTOR, subId(c), { tags: tagList(f.tags) }, projectId))));
 admin.post('/p/:id/events/:sid/cancel', (c) => calendarAct(c, (ctx, projectId) => cancelEvent(ctx, ADMIN_ACTOR, subId(c), projectId)));
+admin.post('/p/:id/events/:sid/restore', (c) => calendarAct(c, (ctx, projectId) => restoreEvent(ctx, ADMIN_ACTOR, subId(c), projectId)));
+admin.post('/p/:id/calendar/archive-past', (c) => {
+  let cleared = 0;
+  return act(
+    c,
+    'calendar',
+    async (ctx, projectId, f) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(f.before ?? '') || Number.isNaN(Date.parse(`${f.before}T00:00:00Z`)) || new Date(`${f.before}T00:00:00Z`).toISOString().slice(0, 10) !== f.before) {
+        throw new EchoError('rule', 'BAD_DATE', 'Pick a date.', 'Choose the day before which finished events are hidden.', 400);
+      }
+      cleared = await archivePast(ctx, ADMIN_ACTOR, projectId, new Date(localDayStart(f.before!, zoneOf(c))).toISOString());
+    },
+    { confirm: true, confirmWhy: 'This hides finished events from the calendar (you can restore them), so it needs your confirmation.', to: (projectId) => calendarTo(c, projectId, { cleared: String(cleared) }) },
+  );
+});
 
 // scratchpad
 admin.post('/p/:id/scratchpad/clear', (c) => act(c, 'scratchpad', (ctx, projectId) => adminClearScratchpad(ctx, projectId), { confirm: true }));

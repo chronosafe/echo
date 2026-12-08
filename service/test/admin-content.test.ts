@@ -393,6 +393,23 @@ describe('content', () => {
     expect(html).toContain('Bob');
   });
 
+  it('shows reply, correction and superseded markers with text labels, and the old message dimmed', async () => {
+    const root = await sendMessage(ctx, s.aliceA, { projectId: s.project.id, to: 'Bob', body: 'plan <b>v1</b>', requiresAck: true });
+    const reply = await sendMessage(ctx, s.bobA, { projectId: s.project.id, to: 'Alice', body: 'ok', requiresAck: false, replyTo: root.messageId });
+    const fix = await sendMessage(ctx, s.aliceA, { projectId: s.project.id, to: 'Bob', body: 'plan v2', requiresAck: true, supersedes: root.messageId });
+    const html = await (await get(`${P}/messages`, cookie)).text();
+    expect(html).toContain(`superseded by #${fix.messageId}`);
+    expect(html).toContain(`reply to #${root.messageId}`);
+    expect(html).toContain(`corrects #${root.messageId}`);
+    expect(html).toContain('plan &lt;b&gt;v1&lt;/b&gt;');
+    expect(html).not.toContain('plan <b>v1');
+    expect(reply.threadId).toBe(root.messageId);
+    // the superseded message is no longer waiting: the waiting list names only the correction
+    const overview = await (await get(P, cookie)).text();
+    expect(overview).not.toContain(`/admin/messages/${root.messageId}/force-ack`);
+    expect(overview).toContain(`/admin/messages/${fix.messageId}/force-ack`);
+  });
+
   it('edits and deletes a to-do; delete needs confirm=yes', async () => {
     const t = await addTodo(ctx, s.aliceA, s.project.id, 'old');
     expect((await post(`${P}/todos/${t.id}/edit`, cookie, { title: 'new <b>' })).status).toBe(303);

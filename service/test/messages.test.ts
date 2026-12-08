@@ -388,10 +388,10 @@ describe('send with a request_id', () => {
 
   it('a repeat returns the original id and recipients and stores one message, one recipient row, one change', async () => {
     const first = await send(s.aliceA);
-    expect(first).toEqual({ messageId: expect.any(Number), recipients: ['Bob'], duplicate: false });
+    expect(first).toEqual({ messageId: expect.any(Number), recipients: ['Bob'], duplicate: false, threadId: first.messageId, replyTo: null, supersedes: null });
     ctx.setNow('2026-11-18T20:05:00.000Z');
     const second = await send(s.aliceA);
-    expect(second).toEqual({ messageId: first.messageId, recipients: ['Bob'], duplicate: true });
+    expect(second).toEqual({ messageId: first.messageId, recipients: ['Bob'], duplicate: true, threadId: first.messageId, replyTo: null, supersedes: null });
     expect(await count('messages')).toBe(1);
     expect(await count('message_recipients')).toBe(1);
     const sent = (await changesSince(ctx, projectId, 0, 500)).filter((c) => c.kind === 'message.sent');
@@ -403,7 +403,7 @@ describe('send with a request_id', () => {
     const first = await send(s.aliceA, { to: 'all' });
     await env.DB.prepare(`DELETE FROM project_agents WHERE agent_id = ?`).bind(s.bob.id).run();
     const again = await send(s.aliceA, { to: 'all' });
-    expect(again).toEqual({ messageId: first.messageId, recipients: first.recipients, duplicate: true });
+    expect(again).toEqual({ messageId: first.messageId, recipients: first.recipients, duplicate: true, threadId: first.messageId, replyTo: null, supersedes: null });
     expect(await count('messages')).toBe(1);
   });
 
@@ -516,7 +516,7 @@ describe('send with a request_id', () => {
   it('without a request_id nothing changes: identical sends are separate messages and the reply has no duplicate', async () => {
     const a = await sendMessage(ctx, s.aliceA, { projectId, to: 'Bob', body: 'same', requiresAck: false });
     const b = await sendMessage(ctx, s.aliceA, { projectId, to: 'Bob', body: 'same', requiresAck: false });
-    expect(Object.keys(a).sort()).toEqual(['messageId', 'recipients']);
+    expect(Object.keys(a).sort()).toEqual(['messageId', 'recipients', 'replyTo', 'supersedes', 'threadId']);
     expect(b.messageId).not.toBe(a.messageId);
     expect(await count('messages')).toBe(2);
     const row = await env.DB.prepare(`SELECT request_id FROM messages WHERE id = ?`).bind(a.messageId).first<{ request_id: string | null }>();

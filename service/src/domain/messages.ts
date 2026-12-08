@@ -28,6 +28,10 @@ export type SendInput = {
    * stores nothing new and returns the original message with duplicate: true.
    */
   requestId?: string;
+  /** A parent message the caller can see in the same project; the new message joins its thread. Agents only. */
+  replyTo?: number;
+  /** One of the caller's own earlier plain messages that this one corrects. Agents only. */
+  supersedes?: number;
 };
 
 export const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,64}$/;
@@ -45,12 +49,26 @@ export type InboxItem = {
   deliveredAt: string | null;
   deferredUntil: string | null;
   acknowledged: boolean;
+  /** The root message's id (this message's own id when it is a root). */
+  threadId: number;
+  replyTo: number | null;
+  /** The older message this one corrects. */
+  supersedes: number | null;
+  /** Set when a newer message corrects this one: it no longer awaits an acknowledgment. */
+  supersededBy: number | null;
+  /** 'sent' only in a thread view, for the caller's own messages. */
+  direction: 'received' | 'sent';
 };
 
 export type SentStatus = {
   messageId: number;
   sentAt: string;
   withdrawn: boolean;
+  threadId: number;
+  replyTo: number | null;
+  supersedes: number | null;
+  supersededBy: number | null;
+  supersededAt: string | null;
   escalateAt: string | null;
   recipients: {
     name: string;
@@ -126,6 +144,14 @@ export type NewMessage = {
   recipientIds: number[];
   /** Set only for an idempotent send: the insert then does nothing on a conflict and the rest of the group is skipped. */
   requestId?: string | null;
+  /** Threading, only for a reply or a correction (sendMessage has validated them). */
+  replyTo?: number | null;
+  threadId?: number | null;
+  /**
+   * A correction: the insert applies only if the old message is still the sender's own plain message, not withdrawn and
+   * not superseded, and the same batch then marks it superseded. Everything after the insert is guarded.
+   */
+  supersedes?: number | null;
 };
 
 /**
@@ -139,21 +165,37 @@ export function newMessageStmts(ctx: Ctx, actor: Actor, m: NewMessage, guarded =
   // With a requestId the first insert is unguarded but ignored on a conflict with the unique request_id index
   // (changes() is then 0), so every later statement is guarded and the whole group is skipped.
   const idem = m.requestId != null;
-  const rest = guarded || idem;
+  const sup = m.supersedes != null;
+  const threaded = m.replyTo != null || m.threadId != null || sup;
+  const rest = guarded || idem || sup;
   const g = rest ? ' WHERE changes() > 0' : '';
-  // The request_id column is named only for an idempotent send, so a deploy that lands before the migration
-  // breaks just that feature, never plain sends, holds, approvals or notices.
-  const cols = `project_id, sender_agent_id, sender_label, body, requires_ack, escalate_at, kind, ref_id, created_at${idem ? ', request_id' : ''}`;
-  const marks = idem ? '?,?,?,?,?,?,?,?,?,?' : '?,?,?,?,?,?,?,?,?';
-  const insert = ctx.db
-    .prepare(
-      guarded
-        ? `INSERT INTO messages (${cols})
-           SELECT ${marks}${g}`
-        : `INSERT INTO messages (${cols})
-           VALUES (${marks})${idem ? ' ON CONFLICT DO NOTHING' : ''}`,
-    )
-    .bind(m.projectId, m.senderAgentId, m.label, m.body, m.requiresAck ? 1 : 0, m.escalateAt, m.kind, m.refId, ctx.now(), ...(idem ? [m.requestId] : []));
+  // The request_id and threading columns are named only in this INSERT when used. Reads name the threading columns,
+  // so migration 0004 must be applied before the Worker is deployed (docs/setup.md).
+  const extraCols = [...(idem ? ['request_id'] : []), ...(threaded ? ['reply_to', 'thread_id', 'supersedes'] : [])];
+  const cols = `project_id, sender_agent_id, sender_label, body, requires_ack, escalate_at, kind, ref_id, created_at${extraCols.map((c) => ', ' + c).join('')}`;
+  const marks = '?,?,?,?,?,?,?,?,?' + ',?'.repeat(extraCols.length);
+  const binds: (string | number | null)[] = [
+    m.projectId, m.senderAgentId, m.label, m.body, m.requiresAck ? 1 : 0, m.escalateAt, m.kind, m.refId, ctx.now(),
+    ...(idem ? [m.requestId!] : []),
+    ...(threaded ? [m.replyTo ?? null, m.threadId ?? null, m.supersedes ?? null] : []),
+  ];
+  let insertSql: string;
+  if (sup) {
+    // Conditional: the old message must still be the sender's own live plain message. Zero rows inserted means the
+    // rest of the group is skipped (every later statement is guarded by changes()).
+    binds.push(m.supersedes!, m.projectId, m.senderAgentId);
+    insertSql = `INSERT INTO messages (${cols})
+           SELECT ${marks} WHERE EXISTS (SELECT 1 FROM messages WHERE id = ? AND project_id = ? AND sender_agent_id = ?
+             AND kind = 'plain' AND withdrawn_at IS NULL AND superseded_by IS NULL)
+           ON CONFLICT DO NOTHING`;
+  } else if (guarded) {
+    insertSql = `INSERT INTO messages (${cols})
+           SELECT ${marks}${g}`;
+  } else {
+    insertSql = `INSERT INTO messages (${cols})
+           VALUES (${marks})${idem ? ' ON CONFLICT DO NOTHING' : ''}`;
+  }
+  const insert = ctx.db.prepare(insertSql).bind(...binds);
   return [
     insert,
     ...m.recipientIds.map((id) =>
@@ -174,6 +216,22 @@ export function newMessageStmts(ctx: Ctx, actor: Actor, m: NewMessage, guarded =
       `UPDATE change_log SET subject_id = (SELECT MAX(id) FROM messages)
        WHERE seq = (SELECT MAX(seq) FROM change_log)${rest ? ' AND changes() > 0' : ''}`,
     ),
+    ...(sup
+      ? [
+          ctx.db
+            .prepare(
+              `UPDATE messages SET superseded_by = (SELECT MAX(id) FROM messages), superseded_at = ?
+               WHERE id = ? AND superseded_by IS NULL AND changes() > 0`,
+            )
+            .bind(ctx.now(), m.supersedes!),
+          ctx.db
+            .prepare(
+              `INSERT INTO change_log (project_id, at, actor, kind, subject_id, data)
+               SELECT ?,?,?,?,?, json_object('by', (SELECT MAX(id) FROM messages)) WHERE changes() > 0`,
+            )
+            .bind(m.projectId, ctx.now(), actorLabel(actor), 'message.superseded', m.supersedes!),
+        ]
+      : []),
   ];
 }
 
@@ -211,11 +269,16 @@ type ItemRow = {
   delivered_at: string | null;
   deferred_until: string | null;
   acked_at: string | null;
+  thread_id: number | null;
+  reply_to: number | null;
+  supersedes: number | null;
+  superseded_by: number | null;
 };
 
 const ITEM_SELECT = `
   SELECT m.id AS message_id, m.project_id, p.name AS project_name, m.kind, m.ref_id, m.sender_label, m.body,
-         m.requires_ack, m.created_at, r.delivered_at, r.deferred_until, r.acked_at
+         m.requires_ack, m.created_at, r.delivered_at, r.deferred_until, r.acked_at,
+         m.thread_id, m.reply_to, m.supersedes, m.superseded_by
   FROM message_recipients r
   JOIN messages m ON m.id = r.message_id
   JOIN projects p ON p.id = m.project_id
@@ -236,6 +299,11 @@ function toItem(r: ItemRow): InboxItem {
     deliveredAt: r.delivered_at,
     deferredUntil: r.deferred_until,
     acknowledged: r.acked_at !== null,
+    threadId: r.thread_id ?? r.message_id,
+    replyTo: r.reply_to,
+    supersedes: r.supersedes,
+    supersededBy: r.superseded_by,
+    direction: 'received',
   };
 }
 
@@ -249,12 +317,12 @@ async function itemsByIds(ctx: Ctx, agentId: number, messageIds: number[]): Prom
 }
 
 /**
- * For an UPDATE of message_recipients: the row's message is not withdrawn and the agent (?1) is still in its
+ * For an UPDATE of message_recipients: the row's message is not withdrawn or superseded and the agent (?1) is still in its
  * project. Correlated, so each candidate row looks its message up by id instead of reading every message.
  */
 const VISIBLE_IDS = `EXISTS (
   SELECT 1 FROM messages m JOIN project_agents pa ON pa.project_id = m.project_id AND pa.agent_id = ?1
-  WHERE m.id = message_recipients.message_id AND m.withdrawn_at IS NULL)`;
+  WHERE m.id = message_recipients.message_id AND m.withdrawn_at IS NULL AND m.superseded_by IS NULL)`;
 
 /** Deferred items whose time has passed come back: the deferral is cleared and they are reported once. */
 async function resurfaceDeferred(ctx: Ctx, agentId: number): Promise<number[]> {
@@ -296,14 +364,21 @@ async function deliver(ctx: Ctx, agentId: number, onlyIds?: number[]): Promise<n
 
 // ---------------------------------------------------------------- send
 
-export type SendResult = { messageId: number; recipients: string[]; duplicate?: boolean };
+export type SendResult = {
+  messageId: number;
+  recipients: string[];
+  duplicate?: boolean;
+  threadId: number;
+  replyTo: number | null;
+  supersedes: number | null;
+};
 
 /** The message this sender already stored under the request id, as a repeat's reply; refuses a different message. */
 async function existingByRequestId(ctx: Ctx, projectId: number, senderId: number, requestId: string, input: SendInput): Promise<SendResult | null> {
   const row = await ctx.db
-    .prepare('SELECT id, body, requires_ack FROM messages WHERE project_id = ? AND sender_agent_id = ? AND request_id = ?')
+    .prepare('SELECT * FROM messages WHERE project_id = ? AND sender_agent_id = ? AND request_id = ?')
     .bind(projectId, senderId, requestId)
-    .first<{ id: number; body: string; requires_ack: number }>();
+    .first<{ id: number; body: string; requires_ack: number; reply_to?: number | null; thread_id?: number | null; supersedes?: number | null }>();
   if (!row) return null;
   const { results } = await ctx.db
     .prepare('SELECT a.name FROM message_recipients r JOIN agents a ON a.id = r.agent_id WHERE r.message_id = ? ORDER BY a.name')
@@ -312,15 +387,85 @@ async function existingByRequestId(ctx: Ctx, projectId: number, senderId: number
   // A named recipient must be one the original went to ("all" is not compared: it expands with membership).
   const want = input.to.trim().toLowerCase();
   const otherRecipient = input.to !== 'all' && !results.some((r) => r.name.toLowerCase() === want);
-  if (row.body !== input.body || (row.requires_ack === 1) !== input.requiresAck || otherRecipient) {
+  // A reply_to left out next to a supersedes is derived from the old message, so only an explicit one is compared.
+  const replyDiffers = (input.replyTo !== undefined || input.supersedes === undefined) && (row.reply_to ?? null) !== (input.replyTo ?? null);
+  const supersedesDiffers = (row.supersedes ?? null) !== (input.supersedes ?? null);
+  if (row.body !== input.body || (row.requires_ack === 1) !== input.requiresAck || otherRecipient || replyDiffers || supersedesDiffers) {
     throw ruleError(
       'REQUEST_ID_REUSED',
       `request_id "${requestId}" was already used for a different message (message ${row.id}); nothing was sent.`,
-      `To retry message ${row.id}, send exactly the same to, body and requires_ack with the same request_id. To send a new message, use a new request_id.`,
+      `To retry message ${row.id}, send exactly the same to, body, requires_ack, reply_to and supersedes with the same request_id. To send a new message, use a new request_id.`,
       409,
     );
   }
-  return { messageId: row.id, recipients: results.map((r) => r.name), duplicate: true };
+  return {
+    messageId: row.id,
+    recipients: results.map((r) => r.name),
+    duplicate: true,
+    threadId: row.thread_id ?? row.id,
+    replyTo: row.reply_to ?? null,
+    supersedes: row.supersedes ?? null,
+  };
+}
+
+type OldRow = {
+  id: number;
+  project_id: number;
+  sender_agent_id: number | null;
+  kind: MessageKind;
+  withdrawn_at: string | null;
+  superseded_by: number | null;
+  thread_id: number | null;
+  reply_to: number | null;
+};
+
+/** Refuses with the specific reason when a message cannot be corrected by this sender (also used after a lost race). */
+async function loadSupersedable(ctx: Ctx, senderId: number, projectId: number, id: number): Promise<OldRow> {
+  const old = await ctx.db
+    .prepare(`SELECT id, project_id, sender_agent_id, kind, withdrawn_at, superseded_by, thread_id, reply_to FROM messages WHERE id = ?`)
+    .bind(id)
+    .first<OldRow>();
+  if (!old || old.project_id !== projectId) {
+    throw ruleError('NOT_SENDER', `There is no message ${id} that you sent in this project.`, 'You can only correct your own messages. Check the id, or reply to the message (reply_to).', 404);
+  }
+  if (old.sender_agent_id !== senderId) {
+    // Same answer as a missing message, so ids cannot be probed for who sent them.
+    throw ruleError('NOT_SENDER', `There is no message ${id} that you sent in this project.`, 'You can only correct your own messages. Check the id, or reply to the message (reply_to).', 404);
+  }
+  if (old.kind !== 'plain') {
+    throw ruleError('NOT_SUPERSEDABLE', `Message ${id} is a ${old.kind} message.`, 'Only plain messages can be corrected. Holds and approvals have their own tools.', 409);
+  }
+  if (old.withdrawn_at) {
+    throw ruleError('MESSAGE_WITHDRAWN', `Message ${id} was withdrawn.`, 'A withdrawn message cannot be corrected. Send a new message.', 409);
+  }
+  if (old.superseded_by !== null) {
+    throw ruleError(
+      'ALREADY_SUPERSEDED',
+      `Message ${id} was already corrected by message ${old.superseded_by}.`,
+      `Correct message ${old.superseded_by} instead (supersedes: ${old.superseded_by}), or reply to it.`,
+      409,
+    );
+  }
+  return old;
+}
+
+/** The parent of a reply: it must be in this project and be one the caller sent or received. */
+async function loadParent(ctx: Ctx, agentId: number, projectId: number, id: number): Promise<{ id: number; thread_id: number | null; withdrawn_at: string | null }> {
+  const p = await ctx.db
+    .prepare(
+      `SELECT m.id, m.thread_id, m.withdrawn_at FROM messages m
+       WHERE m.id = ?1 AND m.project_id = ?2
+         AND (m.sender_agent_id = ?3 OR EXISTS (SELECT 1 FROM message_recipients r WHERE r.message_id = m.id AND r.agent_id = ?3))`,
+    )
+    .bind(id, projectId, agentId)
+    .first<{ id: number; thread_id: number | null; withdrawn_at: string | null }>();
+  if (!p) {
+    throw ruleError('UNKNOWN_PARENT', `There is no message ${id} that you can reply to in this project.`, 'reply_to must be a message you sent or received in this project; check the id in your inbox.', 404);
+  }
+  if (p.withdrawn_at) {
+    throw ruleError('PARENT_WITHDRAWN', `Message ${id} was withdrawn.`, 'Send a new message instead of replying to it.', 409);
+  }
+  return p;
 }
 
 export async function sendMessage(ctx: Ctx, actor: Actor, input: SendInput): Promise<SendResult> {
@@ -356,6 +501,9 @@ export async function sendMessage(ctx: Ctx, actor: Actor, input: SendInput): Pro
 
   if (actor.kind === 'agent') await requireMember(ctx, actor.agentId, input.projectId);
   const senderId = actor.kind === 'agent' ? actor.agentId : null;
+  if ((input.replyTo !== undefined || input.supersedes !== undefined) && senderId === null) {
+    throw ruleError('THREADS_NEED_AGENT', 'reply_to and supersedes can only be sent by an agent.', 'Send the message as an agent.');
+  }
 
   const requestId = input.requestId;
   if (requestId !== undefined) {
@@ -394,6 +542,48 @@ export async function sendMessage(ctx: Ctx, actor: Actor, input: SendInput): Pro
     targets = [hit];
   }
 
+  // Threading, validated after the retry lookup so a retry never trips on state its own first send changed.
+  let replyTo: number | null = null;
+  let threadId: number | null = null;
+  if (input.replyTo !== undefined) {
+    const parent = await loadParent(ctx, senderId!, input.projectId, input.replyTo);
+    replyTo = parent.id;
+    threadId = parent.thread_id ?? parent.id;
+  }
+  if (input.supersedes !== undefined) {
+    const old = await loadSupersedable(ctx, senderId!, input.projectId, input.supersedes);
+    const oldThread = old.thread_id ?? old.id;
+    if (replyTo === null) {
+      replyTo = old.reply_to;
+      threadId = oldThread;
+    } else if (threadId !== oldThread) {
+      throw ruleError(
+        'SUPERSEDE_THREAD_MISMATCH',
+        `Message ${old.id} is in thread ${oldThread}, but reply_to ${replyTo} is in thread ${threadId}.`,
+        'A correction stays in its original thread: leave out reply_to, or reply to a message in the same thread.',
+        409,
+      );
+    }
+    // A correction must reach everyone the original reached who is still in the project.
+    const { results: before } = await ctx.db
+      .prepare(
+        `SELECT a.id, a.name FROM message_recipients r JOIN agents a ON a.id = r.agent_id
+         JOIN project_agents pa ON pa.agent_id = a.id AND pa.project_id = ?2
+         WHERE r.message_id = ?1 AND a.revoked_at IS NULL ORDER BY a.name`,
+      )
+      .bind(old.id, input.projectId)
+      .all<{ id: number; name: string }>();
+    const missing = before.filter((b) => b.id !== senderId && !targets.some((t) => t.id === b.id)).map((b) => b.name);
+    if (missing.length) {
+      throw ruleError(
+        'SUPERSEDE_RECIPIENTS',
+        `The correction would not reach ${missing.join(', ')}, who received message ${old.id}.`,
+        `Send the correction to "all", or to a recipient list that includes ${missing.join(', ')}. You may add recipients.`,
+        409,
+      );
+    }
+  }
+
   const results = await ctx.db.batch(
     newMessageStmts(ctx, actor, {
       projectId: input.projectId,
@@ -406,19 +596,28 @@ export async function sendMessage(ctx: Ctx, actor: Actor, input: SendInput): Pro
       refId: input.refId ?? null,
       recipientIds: targets.map((t) => t.id),
       requestId: requestId ?? null,
+      replyTo,
+      threadId,
+      supersedes: input.supersedes ?? null,
     }),
   );
-  if (requestId !== undefined) {
-    if (results[0].meta.changes === 0) {
+  const threading = (id: number) => ({ threadId: threadId ?? id, replyTo, supersedes: input.supersedes ?? null });
+  if (results[0].meta.changes === 0) {
+    if (requestId !== undefined) {
       // Lost a race with a concurrent send of the same request id: the unique index kept one row, so answer with that one.
       const prior = await existingByRequestId(ctx, input.projectId, senderId!, requestId, input);
       if (prior) return prior;
-      throw ruleError('SEND_NOT_STORED', 'The message was not stored.', 'Retry with the same request_id.', 503);
     }
-    return { messageId: results[0].meta.last_row_id as number, recipients: targets.map((t) => t.name), duplicate: false };
+    // A correction that lost a race (the old message was corrected or withdrawn since the check, or the unique index
+    // on supersedes turned a rival into zero changes): say why.
+    if (input.supersedes !== undefined) await loadSupersedable(ctx, senderId!, input.projectId, input.supersedes);
+    throw ruleError('SEND_NOT_STORED', 'The message was not stored.', 'Retry with the same request_id.', 503);
   }
   const messageId = results[0].meta.last_row_id as number;
-  return { messageId, recipients: targets.map((t) => t.name) };
+  if (requestId !== undefined) {
+    return { messageId, recipients: targets.map((t) => t.name), duplicate: false, ...threading(messageId) };
+  }
+  return { messageId, recipients: targets.map((t) => t.name), ...threading(messageId) };
 }
 
 // ---------------------------------------------------------------- reading
@@ -432,7 +631,7 @@ export async function readInbox(
   await resurfaceDeferred(ctx, agentId);
   const where =
     (opts.projectId !== undefined ? ' AND m.project_id = ?' : '') +
-    (opts.includeAcknowledged ? '' : ' AND r.acked_at IS NULL AND (r.delivered_at IS NULL OR m.requires_ack = 1)');
+    (opts.includeAcknowledged ? '' : ' AND m.superseded_by IS NULL AND r.acked_at IS NULL AND (r.delivered_at IS NULL OR m.requires_ack = 1)');
   const binds: number[] = [agentId];
   if (opts.projectId !== undefined) binds.push(opts.projectId);
   const { results } = await ctx.db.prepare(`${ITEM_SELECT}${where} ORDER BY m.id`).bind(...binds).all<ItemRow>();
@@ -460,7 +659,7 @@ export async function takeForHook(ctx: Ctx, agentId: number): Promise<{ fresh: I
 export async function peekForHook(ctx: Ctx, agentId: number): Promise<{ messageId: number; from: string }[]> {
   const { results } = await ctx.db
     .prepare(
-      `${ITEM_SELECT} AND r.acked_at IS NULL
+      `${ITEM_SELECT} AND m.superseded_by IS NULL AND r.acked_at IS NULL
        AND (r.delivered_at IS NULL OR (r.deferred_until IS NOT NULL AND r.deferred_until <= ?)) ORDER BY m.id`,
     )
     .bind(agentId, ctx.now())
@@ -471,7 +670,7 @@ export async function peekForHook(ctx: Ctx, agentId: number): Promise<{ messageI
 async function awaitingRows(ctx: Ctx, agentId: number, deliveredOnly: boolean): Promise<ItemRow[]> {
   const { results } = await ctx.db
     .prepare(
-      `${ITEM_SELECT} AND m.requires_ack = 1 AND r.acked_at IS NULL${deliveredOnly ? ' AND r.delivered_at IS NOT NULL' : ''}
+      `${ITEM_SELECT} AND m.superseded_by IS NULL AND m.requires_ack = 1 AND r.acked_at IS NULL${deliveredOnly ? ' AND r.delivered_at IS NOT NULL' : ''}
        AND (r.deferred_until IS NULL OR r.deferred_until <= ?) ORDER BY m.id`,
     )
     .bind(agentId, ctx.now())
@@ -503,6 +702,7 @@ type RecipientRow = {
   body: string;
   requires_ack: number;
   withdrawn_at: string | null;
+  superseded_by: number | null;
   acked_at: string | null;
   agent_name: string;
 };
@@ -510,7 +710,7 @@ type RecipientRow = {
 async function loadRecipient(ctx: Ctx, agentId: number, messageId: number): Promise<RecipientRow> {
   const row = await ctx.db
     .prepare(
-      `SELECT m.project_id, m.sender_agent_id, m.body, m.requires_ack, m.withdrawn_at, r.acked_at, a.name AS agent_name
+      `SELECT m.project_id, m.sender_agent_id, m.body, m.requires_ack, m.withdrawn_at, m.superseded_by, r.acked_at, a.name AS agent_name
        FROM message_recipients r JOIN messages m ON m.id = r.message_id JOIN agents a ON a.id = r.agent_id
        WHERE r.message_id = ? AND r.agent_id = ?`,
     )
@@ -521,6 +721,15 @@ async function loadRecipient(ctx: Ctx, agentId: number, messageId: number): Prom
   }
   if (row.withdrawn_at) {
     throw ruleError('MESSAGE_WITHDRAWN', `Message ${messageId} was withdrawn by its sender.`, 'Nothing more is needed for it.', 409);
+  }
+  // An already-acknowledged row keeps its idempotent retry (acknowledge returns, defer says ALREADY_ACKNOWLEDGED).
+  if (row.superseded_by !== null && !row.acked_at) {
+    throw ruleError(
+      'MESSAGE_SUPERSEDED',
+      `Message ${messageId} was corrected by message ${row.superseded_by}.`,
+      `Read and acknowledge message ${row.superseded_by} instead; message ${messageId} no longer needs an answer.`,
+      409,
+    );
   }
   return row;
 }
@@ -545,7 +754,7 @@ export async function deferMessage(ctx: Ctx, agentId: number, messageId: number,
       .prepare(
         `UPDATE message_recipients SET deferred_until = ?, defer_reason = ?, delivered_at = COALESCE(delivered_at, ?)
          WHERE message_id = ? AND agent_id = ? AND acked_at IS NULL
-           AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ? AND withdrawn_at IS NOT NULL)`,
+           AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ? AND (withdrawn_at IS NOT NULL OR superseded_by IS NOT NULL))`,
       )
       .bind(until, why, ctx.now(), messageId, agentId, messageId),
     changeStmt(ctx, { projectId: row.project_id, actor, kind: 'message.deferred', subjectId: messageId, data: { until, reason: why } }, { guarded: true }),
@@ -576,7 +785,7 @@ function ackRecipientStmts(
         `UPDATE message_recipients
          SET acked_at = ?, ack_note = ?, acked_by = ?, deferred_until = NULL, delivered_at = COALESCE(delivered_at, ?)
          WHERE message_id = ? AND agent_id = ? AND acked_at IS NULL
-           AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ? AND withdrawn_at IS NOT NULL)` +
+           AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ? AND (withdrawn_at IS NOT NULL OR superseded_by IS NOT NULL))` +
           (holdAck ? ` AND EXISTS (SELECT 1 FROM holds WHERE id = ? AND acked_at = ? AND acked_by = ?)` : ''),
       )
       .bind(...binds),
@@ -622,7 +831,7 @@ export async function ackOwnRecipientStmts(
   try {
     row = await loadRecipient(ctx, actor.agentId, messageId);
   } catch (e) {
-    if (e instanceof EchoError && (e.code === 'NOT_RECIPIENT' || e.code === 'MESSAGE_WITHDRAWN')) return [];
+    if (e instanceof EchoError && (e.code === 'NOT_RECIPIENT' || e.code === 'MESSAGE_WITHDRAWN' || e.code === 'MESSAGE_SUPERSEDED')) return [];
     throw e;
   }
   if (row.acked_at) return [];
@@ -649,12 +858,17 @@ export async function adminAckMessage(ctx: Ctx, messageId: number, agentId: numb
 // ---------------------------------------------------------------- status, withdraw, pending
 
 export async function messageStatus(ctx: Ctx, agentId: number, messageId?: number): Promise<SentStatus[]> {
-  let msgs: { id: number; created_at: string; withdrawn_at: string | null; escalate_at: string | null }[];
+  type StatusMsg = {
+    id: number; created_at: string; withdrawn_at: string | null; escalate_at: string | null;
+    thread_id: number | null; reply_to: number | null; supersedes: number | null; superseded_by: number | null; superseded_at: string | null;
+  };
+  const COLS = 'id, created_at, withdrawn_at, escalate_at, thread_id, reply_to, supersedes, superseded_by, superseded_at';
+  let msgs: StatusMsg[];
   if (messageId !== undefined) {
     const m = await ctx.db
-      .prepare(`SELECT id, created_at, withdrawn_at, escalate_at, sender_agent_id FROM messages WHERE id = ?`)
+      .prepare(`SELECT ${COLS}, sender_agent_id FROM messages WHERE id = ?`)
       .bind(messageId)
-      .first<{ id: number; created_at: string; withdrawn_at: string | null; escalate_at: string | null; sender_agent_id: number | null }>();
+      .first<StatusMsg & { sender_agent_id: number | null }>();
     if (!m || m.sender_agent_id !== agentId) {
       throw ruleError('NOT_SENDER', `You did not send message ${messageId}.`, 'Status is only available for messages you sent.', 403);
     }
@@ -662,11 +876,11 @@ export async function messageStatus(ctx: Ctx, agentId: number, messageId?: numbe
   } else {
     const { results } = await ctx.db
       .prepare(
-        `SELECT id, created_at, withdrawn_at, escalate_at FROM messages
+        `SELECT ${COLS} FROM messages
          WHERE sender_agent_id = ? ORDER BY id DESC LIMIT 50`,
       )
       .bind(agentId)
-      .all<{ id: number; created_at: string; withdrawn_at: string | null; escalate_at: string | null }>();
+      .all<StatusMsg>();
     msgs = results;
   }
   if (!msgs.length) return [];
@@ -685,6 +899,11 @@ export async function messageStatus(ctx: Ctx, agentId: number, messageId?: numbe
     messageId: m.id,
     sentAt: m.created_at,
     withdrawn: m.withdrawn_at !== null,
+    threadId: m.thread_id ?? m.id,
+    replyTo: m.reply_to,
+    supersedes: m.supersedes,
+    supersededBy: m.superseded_by,
+    supersededAt: m.superseded_at,
     escalateAt: m.escalate_at,
     recipients: rec
       .filter((r) => r.message_id === m.id)
@@ -745,7 +964,7 @@ export async function pendingMessages(ctx: Ctx, projectId: number): Promise<Pend
        FROM message_recipients r
        JOIN messages m ON m.id = r.message_id
        JOIN agents a ON a.id = r.agent_id
-       WHERE m.project_id = ? AND m.withdrawn_at IS NULL AND r.acked_at IS NULL AND (m.requires_ack = 1 OR r.delivered_at IS NULL)
+       WHERE m.project_id = ? AND m.withdrawn_at IS NULL AND m.superseded_by IS NULL AND r.acked_at IS NULL AND (m.requires_ack = 1 OR r.delivered_at IS NULL)
        ORDER BY m.id, a.name`,
     )
     .bind(projectId)
@@ -780,6 +999,11 @@ export type MessageLine = {
   requiresAck: boolean;
   sentAt: string;
   withdrawnAt: string | null;
+  threadId: number;
+  replyTo: number | null;
+  supersedes: number | null;
+  supersededBy: number | null;
+  supersededAt: string | null;
   recipients: { name: string; deliveredAt: string | null; ackedAt: string | null; ackedBy: string | null; deferredUntil: string | null; escalatedAt: string | null }[];
 };
 
@@ -787,10 +1011,14 @@ export type MessageLine = {
 export async function allMessages(ctx: Ctx, projectId: number, limit = 200): Promise<MessageLine[]> {
   const { results: msgs } = await ctx.db
     .prepare(
-      `SELECT id, sender_label, body, kind, requires_ack, created_at, withdrawn_at FROM messages WHERE project_id = ? ORDER BY id DESC LIMIT ?`,
+      `SELECT id, sender_label, body, kind, requires_ack, created_at, withdrawn_at, thread_id, reply_to, supersedes, superseded_by, superseded_at
+       FROM messages WHERE project_id = ? ORDER BY id DESC LIMIT ?`,
     )
     .bind(projectId, limit)
-    .all<{ id: number; sender_label: string; body: string; kind: MessageKind; requires_ack: number; created_at: string; withdrawn_at: string | null }>();
+    .all<{
+      id: number; sender_label: string; body: string; kind: MessageKind; requires_ack: number; created_at: string; withdrawn_at: string | null;
+      thread_id: number | null; reply_to: number | null; supersedes: number | null; superseded_by: number | null; superseded_at: string | null;
+    }>();
   if (!msgs.length) return [];
   const { results: recs } = await ctx.db
     .prepare(
@@ -808,8 +1036,156 @@ export async function allMessages(ctx: Ctx, projectId: number, limit = 200): Pro
     requiresAck: m.requires_ack === 1,
     sentAt: m.created_at,
     withdrawnAt: m.withdrawn_at,
+    threadId: m.thread_id ?? m.id,
+    replyTo: m.reply_to,
+    supersedes: m.supersedes,
+    supersededBy: m.superseded_by,
+    supersededAt: m.superseded_at,
     recipients: recs
       .filter((r) => r.message_id === m.id)
       .map((r) => ({ name: r.name, deliveredAt: r.delivered_at, ackedAt: r.acked_at, ackedBy: r.acked_by, deferredUntil: r.deferred_until, escalatedAt: r.escalated_at })),
   }));
+}
+
+// ---------------------------------------------------------------- threads
+
+/** The first line of a message, whitespace collapsed, at most 120 characters. */
+function subjectOf(body: string): string {
+  const line = body.split('\n').map((l) => l.replace(/\s+/g, ' ').trim()).find((l) => l) ?? '';
+  const chars = Array.from(line);
+  return chars.length > 120 ? chars.slice(0, 117).join('') + '...' : line;
+}
+
+function noThread(id: number) {
+  return ruleError('UNKNOWN_THREAD', `There is no thread containing message ${id} that you can see.`, 'Give the id of a message you sent or received (the thread_id from echo_threads or an inbox item).', 404);
+}
+
+/**
+ * One thread as the caller sees it, oldest first: the messages sent to them (read semantics as the inbox: reading
+ * delivers) and the messages they sent (direction 'sent', nothing delivered). Superseded messages are included with
+ * supersededBy. By default the whole conversation is returned; includeAcknowledged: false keeps only what still waits.
+ */
+export async function readThread(
+  ctx: Ctx,
+  agentId: number,
+  messageId: number,
+  opts: { projectId?: number; includeAcknowledged?: boolean } = {},
+): Promise<InboxItem[]> {
+  // The id must be a message the caller sent or received (as for reply_to), so a thread id never leaks.
+  const any = await ctx.db
+    .prepare(
+      `SELECT m.id, m.project_id, m.thread_id FROM messages m
+       JOIN project_agents pa ON pa.project_id = m.project_id AND pa.agent_id = ?2
+       WHERE m.id = ?1 AND (m.sender_agent_id = ?2 OR EXISTS (SELECT 1 FROM message_recipients r WHERE r.message_id = m.id AND r.agent_id = ?2))`,
+    )
+    .bind(messageId, agentId)
+    .first<{ id: number; project_id: number; thread_id: number | null }>();
+  if (!any || (opts.projectId !== undefined && opts.projectId !== any.project_id)) throw noThread(messageId);
+  const tid = any.thread_id ?? any.id;
+  const all = opts.includeAcknowledged !== false;
+
+  // No resurfaceDeferred here: it works on all of the caller's rows, and this read shows only one thread.
+  const { results: recv } = await ctx.db
+    .prepare(
+      `${ITEM_SELECT} AND (m.id = ? OR m.thread_id = ?)${all ? '' : ' AND m.superseded_by IS NULL AND r.acked_at IS NULL AND (r.delivered_at IS NULL OR m.requires_ack = 1)'} ORDER BY m.id`,
+    )
+    .bind(agentId, tid, tid)
+    .all<ItemRow>();
+  await deliver(ctx, agentId, recv.filter((r) => r.delivered_at === null && r.superseded_by === null).map((r) => r.message_id));
+  const items = await itemsByIds(ctx, agentId, recv.map((r) => r.message_id));
+
+  if (all) {
+    const have = new Set(items.map((i) => i.messageId));
+    const { results: sent } = await ctx.db
+      .prepare(
+        `SELECT m.id AS message_id, m.project_id, p.name AS project_name, m.kind, m.ref_id, m.sender_label, m.body,
+                m.requires_ack, m.created_at, NULL AS delivered_at, NULL AS deferred_until, NULL AS acked_at,
+                m.thread_id, m.reply_to, m.supersedes, m.superseded_by
+         FROM messages m JOIN projects p ON p.id = m.project_id
+         JOIN project_agents pa ON pa.project_id = m.project_id AND pa.agent_id = ?1
+         WHERE m.sender_agent_id = ?1 AND m.withdrawn_at IS NULL AND (m.id = ?2 OR m.thread_id = ?2) ORDER BY m.id`,
+      )
+      .bind(agentId, tid)
+      .all<ItemRow>();
+    for (const r of sent) if (!have.has(r.message_id)) items.push({ ...toItem(r), direction: 'sent' });
+    items.sort((a, b) => a.messageId - b.messageId);
+  }
+  return items;
+}
+
+export type ThreadSummary = {
+  threadId: number;
+  project: string;
+  subject: string;
+  lastActivityAt: string;
+  lastFrom: string;
+  messageCount: number;
+  unackedCount: number;
+};
+
+/**
+ * Threads (a root with at least one reply or correction) the caller sent or received messages in, that either still
+ * wait on them or had activity in the last recentDays. Unanswered first, then newest. Read-only: delivers nothing.
+ */
+export async function listThreads(
+  ctx: Ctx,
+  agentId: number,
+  opts: { projectId?: number; recentDays?: number; limit?: number } = {},
+): Promise<ThreadSummary[]> {
+  const recentDays = opts.recentDays ?? 7;
+  const limit = opts.limit ?? 20;
+  const cutoff = new Date(Date.parse(ctx.now()) - recentDays * 86_400_000).toISOString();
+  const VIS = `FROM messages m
+    JOIN projects p ON p.id = m.project_id
+    JOIN project_agents pa ON pa.project_id = m.project_id AND pa.agent_id = ?1
+    LEFT JOIN message_recipients r ON r.message_id = m.id AND r.agent_id = ?1
+    WHERE (m.sender_agent_id = ?1 OR r.agent_id IS NOT NULL)${opts.projectId !== undefined ? ' AND m.project_id = ?2' : ''}`;
+  const pre = opts.projectId !== undefined ? [agentId, opts.projectId] : [agentId];
+  const n = pre.length;
+  const { results: agg } = await ctx.db
+    .prepare(
+      `SELECT COALESCE(m.thread_id, m.id) AS tid, MAX(m.created_at) AS last_at,
+              SUM(CASE WHEN r.agent_id IS NOT NULL AND r.acked_at IS NULL AND m.superseded_by IS NULL
+                        AND (m.requires_ack = 1 OR r.delivered_at IS NULL) THEN 1 ELSE 0 END) AS unacked
+       ${VIS} AND m.withdrawn_at IS NULL
+       GROUP BY tid
+       HAVING SUM(CASE WHEN m.thread_id IS NOT NULL THEN 1 ELSE 0 END) > 0 AND (unacked > 0 OR last_at >= ?${n + 1})
+       ORDER BY (unacked > 0) DESC, last_at DESC, tid DESC LIMIT ?${n + 2}`,
+    )
+    .bind(...pre, cutoff, limit)
+    .all<{ tid: number; last_at: string; unacked: number }>();
+  if (!agg.length) return [];
+
+  // The messages of those threads that the caller can see (a withdrawn root is kept to say so).
+  const { results: rows } = await ctx.db
+    .prepare(
+      `SELECT m.id, COALESCE(m.thread_id, m.id) AS tid, p.name AS project, m.sender_label, m.body, m.created_at, m.withdrawn_at, m.supersedes, m.superseded_by
+       ${VIS} AND COALESCE(m.thread_id, m.id) IN (SELECT value FROM json_each(?${n + 1}))
+       ORDER BY m.id`,
+    )
+    .bind(...pre, JSON.stringify(agg.map((a) => a.tid)))
+    .all<{ id: number; tid: number; project: string; sender_label: string; body: string; created_at: string; withdrawn_at: string | null; supersedes: number | null; superseded_by: number | null }>();
+  return agg.map((a) => {
+    const mine = rows.filter((r) => r.tid === a.tid);
+    const live = mine.filter((r) => !r.withdrawn_at);
+    const root = mine.find((r) => r.id === a.tid);
+    // A corrected root shows its correction's first line (follow the chain among messages the caller can see).
+    let subjectRow = root ?? live[0];
+    for (let hop = 0; hop < 50 && subjectRow?.superseded_by != null; hop++) {
+      const next = live.find((r) => r.id === subjectRow!.superseded_by);
+      if (!next) break;
+      subjectRow = next;
+    }
+    const last = live[live.length - 1];
+    if (!last) return null;
+    return {
+      threadId: a.tid,
+      project: subjectRow?.project ?? last.project,
+      subject: root?.withdrawn_at ? '(withdrawn)' : subjectOf(subjectRow?.body ?? ''),
+      lastActivityAt: a.last_at,
+      lastFrom: last.sender_label,
+      messageCount: live.length,
+      unackedCount: a.unacked,
+    };
+  }).filter((t): t is ThreadSummary => t !== null);
 }

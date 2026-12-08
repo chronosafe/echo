@@ -15,6 +15,11 @@ export function visible(s: string): string {
   return s.replace(/\\/g, '\\\\').replace(INVISIBLE, (c) => `\\u{${c.codePointAt(0)!.toString(16).toUpperCase()}}`);
 }
 
+/** Like visible(), but a backslash stays as typed: for one-line summaries where the doubling would only mislead. */
+export function showInvisible(s: string): string {
+  return s.replace(INVISIBLE, (c) => `\\u{${c.codePointAt(0)!.toString(16).toUpperCase()}}`);
+}
+
 export const PRETTY_CAP = 256 * 1024;
 export const DIFF_CELLS_CAP = 4_000_000;
 export const DIFF_CHANGED_CAP = 2000;

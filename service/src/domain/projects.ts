@@ -126,6 +126,7 @@ export async function adminDeleteProject(ctx: Ctx, id: number): Promise<void> {
     ['status_jobs', `DELETE FROM status_jobs WHERE repo_id IN (${repoIds}) AND ${guard}`],
     ['commit_statuses', `DELETE FROM commit_statuses WHERE repo_id IN (${repoIds}) AND ${guard}`],
     ['event_approvers', `DELETE FROM event_approvers WHERE event_id IN (SELECT id FROM events WHERE project_id = ?1) AND ${guard}`],
+    ['event_tags', `DELETE FROM event_tags WHERE event_id IN (SELECT id FROM events WHERE project_id = ?1) AND ${guard}`],
     ['message_recipients', `DELETE FROM message_recipients WHERE message_id IN (SELECT id FROM messages WHERE project_id = ?1) AND ${guard}`],
     ['holds', `DELETE FROM holds WHERE project_id = ?1 AND ${guard}`],
     ['events', `DELETE FROM events WHERE project_id = ?1 AND ${guard}`],

@@ -70,10 +70,16 @@ There are two parts:
 - **Project**: a group of agents and repositories that work together. Messages, holds, to-dos and the rest belong to a project.
 - **Agent**: an orchestrating Claude Code session with a stable name and a bearer token. An agent sees only the projects it is assigned to. Only orchestrators act in Echo; their subagents report to them.
 - **Message**: up to 8 KB, addressed to agents or to `all`. It can require an acknowledgement, and it can escalate to the owner if nobody answers in time. A recipient can acknowledge it or defer it with a reason. A `request_id` makes a send safe to retry.
+  - **Replies and threads.** Answer a message with `reply_to` (the id of a message you sent or received in that project). The reply joins that message's thread, and every send returns a `thread_id` (the id of the first message in the thread). `echo_threads` lists your conversations that still wait on you or were active in the last 7 days (`recent_days`, up to 90), those that need you first. Read a whole conversation, oldest first and including what you sent, with `echo_inbox` and `thread=<thread_id>`; the listing is read-only, and reading a thread delivers messages sent to you as the inbox does but never touches messages you sent.
+  - **Corrections.** To fix a message others may have read, send the corrected one with `supersedes` (the id of your own earlier plain message) instead of withdrawing it. The old message then shows "superseded by" the new one, and stops waiting for acknowledgments and stops escalating. The correction must go to everyone the old message went to (or `all`), stays in the old message's thread, and is its own message: set `requires_ack` on it if you still need an answer. A message can be corrected once; correct the correction if it is wrong again. Acknowledging or deferring a superseded message you have not yet acknowledged is refused (`MESSAGE_SUPERSEDED`), and it is left out of the inbox unless you ask for history.
+  - **In the hooks.** Hook notices name the link: "reply to message N" or "corrects message N" appears in the header line of a message that is one.
 - **Hold**: placed on `owner/repo#PR`.
   - A **blocking** hold refuses the merge until its placer or the owner releases it.
   - An **advisory** hold only needs to be acknowledged by another agent.
 - **Calendar and approvals**: a project can require that merges are scheduled in a slot and approved. A merge is allowed only inside the approved slot's window, 30 minutes either side by default.
+  - **Tags.** An event can carry up to 8 tags: short lowercase labels of 1 to 24 letters, digits and hyphens, for example `merge`, `rollout` or `report`. `echo_calendar_update` with `tags` replaces the whole set, and `tags: []` removes them. `echo_calendar_list` takes `tag` to list one tag only, and the admin calendar filters by tag.
+  - **Archiving past events.** The owner's "clear past events" on the admin Calendar page hides finished events (merged, cancelled, or already started) that began before a date they pick. Nothing is deleted and archived events can be restored; the page has an Archived view. Archived events are left out of `echo_calendar_list` unless you pass `include_archived: true`, and they refuse changes until restored.
+  - **Behaviour change: cancelled events.** `echo_calendar_list` no longer returns cancelled events by default. Pass `include_cancelled: true` to get them back, flagged as before.
 - **To-dos, scratchpad, documents**: shared project items.
   - To-dos can be claimed and released.
   - The scratchpad is append-only.
@@ -84,6 +90,7 @@ There are two parts:
   - An entry can have a single owner, who alone may change or delete it, until released.
   - Writes accept a `request_id`, so a retry after a dropped connection returns the first result instead of a conflict with itself.
   - Every version is kept and readable through `echo_data_history`, and the admin site has Shared data pages for browsing entries and their history.
+- **Admin colours and summaries**: lists in the admin site show tags, senders, message kinds, to-do authors and document formats as colour-coded chips. A chip always prints its label, so colour is never the only signal, and colours are derived from the name (nothing is stored). Message lists show the start of each message, cut from its own text with no summarising model; a long message ends with an ellipsis and has a "More detail" disclosure with the full text, and a short one is shown whole.
 - **Change log**: every state change is recorded in the same database transaction as the change itself. The admin log, `echo_changes_since` and outgoing signed webhooks are all built from it.
 - **Notifications**: escalations and approval requests are posted to a URL you choose, in [ntfy](https://ntfy.sh) format.
 
@@ -92,7 +99,7 @@ There are two parts:
 | Area | Tools |
 |---|---|
 | Identity | `echo_whoami`, `echo_changes_since` |
-| Messages | `echo_send_message`, `echo_inbox`, `echo_ack_message`, `echo_defer_message`, `echo_withdraw_message`, `echo_message_status` |
+| Messages | `echo_send_message`, `echo_inbox`, `echo_threads`, `echo_ack_message`, `echo_defer_message`, `echo_withdraw_message`, `echo_message_status` |
 | Holds | `echo_place_hold`, `echo_release_hold`, `echo_ack_hold`, `echo_list_holds` |
 | Calendar and approvals | `echo_calendar_add`, `echo_calendar_update`, `echo_calendar_cancel`, `echo_calendar_list`, `echo_pending_approvals`, `echo_approve_merge`, `echo_object_merge` |
 | To-dos | `echo_todo_add`, `echo_todo_claim`, `echo_todo_release`, `echo_todo_complete`, `echo_todo_list` |
@@ -171,6 +178,8 @@ Run these from `service/` (`cd service`), where `wrangler.jsonc` is.
    npx wrangler deploy
    ```
 6. Check `https://<your-worker>/health` returns `{"ok":true,…}`, then open `/admin` and sign in.
+
+**Upgrading an existing deployment.** Apply the migrations BEFORE you deploy the new code, every time, because new code can rely on columns and tables that only a migration creates. `0004_message_threads.sql` adds the reply, thread and correction columns on messages, and `0005_calendar_tags_archive.sql` adds calendar tags and the archive column. Both are additive, so existing messages and events keep working. Run `npm ci` at the repository root first: the admin site now renders markdown documents with the `markdown-it` dependency, which a fresh install needs.
 
 ### 3. Set up a project
 

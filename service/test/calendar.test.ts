@@ -167,7 +167,7 @@ describe('calendar', () => {
       onMove: async () => [],
     });
     await expect(add(6)).rejects.toMatchObject({ code: 'NO_APPROVERS' });
-    expect((await listEvents(ctx, s.bobA, { projectId, from: DAY[0], to: DAY[1] })).map((e) => e.cancelled)).toEqual([true]);
+    expect((await listEvents(ctx, s.bobA, { projectId, from: DAY[0], to: DAY[1], includeCancelled: true })).map((e) => e.cancelled)).toEqual([true]);
     expect((await logged('event.cancelled'))[0].data).toEqual({ refused: 'NO_APPROVERS' });
   });
 

@@ -102,7 +102,7 @@ export function hookError(detail: string): string {
 
 // ---- message hooks. Field names are the service's: see service/src/api/hooks.ts.
 
-export type MessageItem = { messageId: number; from: string; body: string; requiresAck: boolean; sentAt: string };
+export type MessageItem = { messageId: number; from: string; body: string; requiresAck: boolean; sentAt: string; replyTo?: number | null; supersedes?: number | null };
 export type HoldItem = { id: number; repo: string; pr: number; kind: string; reason: string; placedBy: string; placedAt: string };
 export type ApprovalItem = { eventId: number; repo: string; pr: number; startsAt: string; merger: string };
 export type Orientation = {
@@ -117,7 +117,8 @@ export type Orientation = {
 
 /** Bodies are written by other agents: a header line Echo controls, then the body indented so it cannot pose as an Echo line. */
 function message(m: MessageItem): string {
-  const head = `From ${m.from} at ${m.sentAt} (message ${m.messageId}${m.requiresAck ? ', needs acknowledgment' : ''}):`;
+  const refs = [Number.isInteger(m.replyTo) ? `, reply to message ${m.replyTo}` : '', Number.isInteger(m.supersedes) ? `, corrects message ${m.supersedes}` : ''].join('');
+  const head = `From ${m.from} at ${m.sentAt} (message ${m.messageId}${refs}${m.requiresAck ? ', needs acknowledgment' : ''}):`;
   return [head, ...String(m.body).split(/\r\n|\r|\n/).map((l) => `  ${l}`)].join('\n');
 }
 const section = (title: string, lines: string[]): string[] => (lines.length ? [`${title}:`, ...lines] : []);
